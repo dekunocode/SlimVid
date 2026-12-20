@@ -1,0 +1,57 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod core;
+mod settings;
+mod ui;
+mod win32;
+
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui_platform::application;
+
+use crate::settings::{
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    load_settings,
+};
+use crate::ui::main_view::{MainView, register_key_bindings};
+
+fn main() {
+    let initial_settings = load_settings();
+
+    application().run(move |cx: &mut App| {
+        register_key_bindings(cx);
+
+        let window_bounds = WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+            cx,
+        ));
+
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(window_bounds),
+                window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("SlimVid".into()),
+                    ..Default::default()
+                }),
+                is_resizable: true,
+                is_minimizable: true,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| MainView::new(window, cx, initial_settings));
+                let view_for_close = view.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    view_for_close.update(cx, |v, _| {
+                        v.shutdown();
+                    });
+                    true
+                });
+                view
+            },
+        )
+        .detach_and_log_err(cx);
+
+        cx.activate(true);
+    });
+}
