@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui::{
     App, Context, ExternalPaths, FocusHandle, Focusable, KeyBinding, SharedString, Window, actions,
@@ -8,7 +9,8 @@ use gpui::{
 };
 
 use crate::core::compress::{
-    CompressEvent, Preset, ProgressSnapshot, is_supported_video_file, start_compression,
+    CompressEvent, CompressionControl, Preset, ProgressSnapshot, SUPPORTED_VIDEO_EXTENSIONS,
+    is_supported_video_file, start_compression,
 };
 use crate::core::ffmpeg_locator::{
     DownloadEvent, DownloadPhase, FFMPEG_SOURCE_LABEL, FfmpegPaths, locate_ffmpeg, locate_in_dir,
@@ -50,7 +52,7 @@ enum JobState {
         duration_secs: Option<f64>,
         progress: Option<ProgressSnapshot>,
         preset: Preset,
-        cancel: Arc<AtomicBool>,
+        control: Arc<CompressionControl>,
     },
     Done {
         output_path: PathBuf,
@@ -125,8 +127,8 @@ impl MainView {
         if let SetupState::Downloading { cancel, .. } = &self.setup_state {
             cancel.store(true, Ordering::Relaxed);
         }
-        if let JobState::Running { cancel, .. } = &self.job_state {
-            cancel.store(true, Ordering::Relaxed);
+        if let JobState::Running { control, .. } = &self.job_state {
+            control.cancel_and_cleanup(Duration::from_secs(2));
         }
         save_settings(&self.settings);
     }
@@ -196,6 +198,7 @@ impl MainView {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let mut finished = false;
             while let Ok(event) = rx.recv().await {
                 let mut done = false;
                 let _ = this.update(cx, |view, cx| match event {
@@ -239,8 +242,19 @@ impl MainView {
                     }
                 });
                 if done {
+                    finished = true;
                     break;
                 }
+            }
+            if !finished {
+                let _ = this.update(cx, |view, cx| {
+                    if matches!(view.setup_state, SetupState::Downloading { .. }) {
+                        view.setup_state = SetupState::Idle {
+                            error: Some("Download worker stopped unexpectedly.".into()),
+                        };
+                        cx.notify();
+                    }
+                });
             }
         })
         .detach();
@@ -302,12 +316,7 @@ impl MainView {
 
         let mut dialog = rfd::AsyncFileDialog::new()
             .set_title("Select video to compress")
-            .add_filter(
-                "Video files",
-                &[
-                    "mp4", "mov", "mkv", "webm", "avi", "m4v", "wmv", "flv", "ts", "mts", "m2ts",
-                ],
-            );
+            .add_filter("Video files", SUPPORTED_VIDEO_EXTENSIONS);
         if let Some(hwnd) = self.main_hwnd.as_ref() {
             dialog = dialog.set_parent(hwnd);
         }
@@ -370,8 +379,8 @@ impl MainView {
         let encoder = self.encoder.unwrap_or(VideoEncoder::CpuX264);
         let preset = self.settings.preset;
         let input_name = file_name_display(&input);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let rx = start_compression(paths, input, preset, encoder, Arc::clone(&cancel));
+        let control = CompressionControl::new();
+        let rx = start_compression(paths, input, preset, encoder, Arc::clone(&control));
 
         self.job_state = JobState::Running {
             input_name: input_name.clone(),
@@ -379,11 +388,12 @@ impl MainView {
             duration_secs: None,
             progress: None,
             preset,
-            cancel,
+            control,
         };
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let mut finished = false;
             while let Ok(event) = rx.recv().await {
                 let mut done = false;
                 let _ = this.update(cx, |view, cx| match event {
@@ -449,16 +459,27 @@ impl MainView {
                     }
                 });
                 if done {
+                    finished = true;
                     break;
                 }
+            }
+            if !finished {
+                let _ = this.update(cx, |view, cx| {
+                    if matches!(view.job_state, JobState::Running { .. }) {
+                        view.job_state = JobState::Error {
+                            message: "Compression worker stopped unexpectedly.".into(),
+                        };
+                        cx.notify();
+                    }
+                });
             }
         })
         .detach();
     }
 
     fn cancel_compression(&mut self, cx: &mut Context<Self>) {
-        if let JobState::Running { cancel, .. } = &self.job_state {
-            cancel.store(true, Ordering::Relaxed);
+        if let JobState::Running { control, .. } = &self.job_state {
+            control.cancel();
             cx.notify();
         }
     }
@@ -635,8 +656,9 @@ impl MainView {
                 downloaded,
                 total,
                 phase,
-                ..
+                cancel,
             } => {
+                let cancelling = cancel.load(Ordering::Relaxed);
                 let fraction = match (*phase, *total) {
                     (DownloadPhase::Extracting, _) => 1.0_f32,
                     (DownloadPhase::Downloading, Some(tot)) if tot > 0 => {
@@ -702,7 +724,7 @@ impl MainView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_download_ffmpeg(cx);
                                     }))
-                                    .child("Cancel"),
+                                    .child(if cancelling { "Cancelling..." } else { "Cancel" }),
                             ),
                     )
             }
@@ -746,6 +768,7 @@ impl MainView {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .p_3()
                             .rounded(px(8.0))
                             .bg(t.card_elevated)
@@ -763,7 +786,7 @@ impl MainView {
                             .child(
                                 div()
                                     .text_color(t.text_muted)
-                                    .child(format!("Install to: {dest}")),
+                                    .child(format!("Install to: {}", truncate_chars(&dest, 56))),
                             )
                             .child(
                                 div()
@@ -892,8 +915,9 @@ impl MainView {
                 duration_secs,
                 progress,
                 preset,
-                ..
+                control,
             } => {
+                let cancelling = control.is_cancelled();
                 let frac = progress.map(|p| p.fraction).unwrap_or(0.0);
                 let meta = match (*original_size, *duration_secs) {
                     (Some(sz), Some(dur)) => format!(
@@ -983,7 +1007,7 @@ impl MainView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_compression(cx);
                                     }))
-                                    .child("Cancel"),
+                                    .child(if cancelling { "Cancelling..." } else { "Cancel" }),
                             ),
                     )
             }

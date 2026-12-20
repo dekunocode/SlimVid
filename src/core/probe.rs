@@ -9,6 +9,7 @@ use crate::win32::apply_no_window;
 pub struct MediaInfo {
     pub duration_secs: f64,
     pub file_size_bytes: u64,
+    pub video_stream_index: Option<u32>,
     pub video_codec: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -32,6 +33,7 @@ struct FfprobeFormat {
 
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
+    index: Option<u32>,
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<u32>,
@@ -57,12 +59,7 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<MediaIn
             s.codec_type.as_deref() == Some("video")
                 && s.disposition.as_ref().and_then(|d| d.attached_pic) != Some(1)
         })
-        .or_else(|| {
-            parsed
-                .streams
-                .iter()
-                .find(|s| s.codec_type.as_deref() == Some("video"))
-        });
+        .ok_or_else(|| "No video stream found in file.".to_string())?;
 
     let audio_stream = parsed
         .streams
@@ -76,7 +73,8 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<MediaIn
         .and_then(|s| s.parse::<f64>().ok())
         .or_else(|| {
             video_stream
-                .and_then(|s| s.duration.as_deref())
+                .duration
+                .as_deref()
                 .and_then(|s| s.parse::<f64>().ok())
         })
         .filter(|d| d.is_finite() && *d > 0.0)
@@ -98,9 +96,10 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<MediaIn
     Ok(MediaInfo {
         duration_secs,
         file_size_bytes,
-        video_codec: video_stream.and_then(|s| s.codec_name.clone()),
-        width: video_stream.and_then(|s| s.width),
-        height: video_stream.and_then(|s| s.height),
+        video_stream_index: video_stream.index,
+        video_codec: video_stream.codec_name.clone(),
+        width: video_stream.width,
+        height: video_stream.height,
         audio_codec: audio_stream.and_then(|s| s.codec_name.clone()),
         audio_bitrate_bps,
         has_audio: audio_stream.is_some(),
@@ -108,13 +107,18 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<MediaIn
 }
 
 pub fn probe_media(ffprobe: &Path, input: &Path) -> Result<MediaInfo, String> {
-    let fallback_size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let meta = std::fs::metadata(input)
+        .map_err(|e| format!("Cannot read {}: {e}", input.display()))?;
+    if meta.len() == 0 {
+        return Err("Input file is empty (0 bytes).".into());
+    }
+    let fallback_size = meta.len();
 
     let mut cmd = Command::new(ffprobe);
     apply_no_window(&mut cmd);
     cmd.args([
         "-v",
-        "quiet",
+        "error",
         "-print_format",
         "json",
         "-show_format",
@@ -131,11 +135,12 @@ pub fn probe_media(ffprobe: &Path, input: &Path) -> Result<MediaInfo, String> {
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "ffprobe failed for {}: {}",
-            input.display(),
-            err.trim()
-        ));
+        let detail = err.trim();
+        return Err(if detail.is_empty() {
+            format!("ffprobe failed for {}.", input.display())
+        } else {
+            format!("ffprobe failed for {}: {detail}", input.display())
+        });
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -185,6 +190,7 @@ mod tests {
         let json = r#"{
             "streams": [
                 {
+                    "index": 0,
                     "codec_type": "video",
                     "codec_name": "mjpeg",
                     "width": 500,
@@ -192,6 +198,7 @@ mod tests {
                     "disposition": { "attached_pic": 1 }
                 },
                 {
+                    "index": 1,
                     "codec_type": "video",
                     "codec_name": "vp9",
                     "width": 1280,
@@ -205,6 +212,7 @@ mod tests {
         let info = parse_ffprobe_json(json, 1_234_567).unwrap();
         assert!((info.duration_secs - 15.25).abs() < 1e-6);
         assert_eq!(info.file_size_bytes, 1_234_567);
+        assert_eq!(info.video_stream_index, Some(1));
         assert_eq!(info.video_codec.as_deref(), Some("vp9"));
         assert_eq!(info.width, Some(1280));
         assert!(!info.has_audio);
@@ -212,8 +220,34 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_or_zero_duration() {
-        let json = r#"{"streams": [], "format": {"duration": "0"}}"#;
+    fn rejects_invalid_or_zero_duration_and_audio_only() {
+        let json = r#"{"streams": [{"codec_type": "video"}], "format": {"duration": "0"}}"#;
         assert!(parse_ffprobe_json(json, 100).is_err());
+
+        let audio_only = r#"{
+            "streams": [{"index": 0, "codec_type": "audio", "codec_name": "aac"}],
+            "format": {"duration": "12.0"}
+        }"#;
+        assert!(parse_ffprobe_json(audio_only, 100).is_err());
+
+        let attached_only = r#"{
+            "streams": [{"index": 0, "codec_type": "video", "codec_name": "mjpeg", "disposition": {"attached_pic": 1}}],
+            "format": {"duration": "12.0"}
+        }"#;
+        assert!(parse_ffprobe_json(attached_only, 100).is_err());
+    }
+
+    #[test]
+    fn probe_media_rejects_zero_byte_file() {
+        let dir = std::env::temp_dir().join(format!("slimvid_probe_zero_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.mp4");
+        std::fs::write(&empty, b"").unwrap();
+
+        let err = probe_media(Path::new("ffprobe"), &empty).unwrap_err();
+        assert!(err.contains("empty"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

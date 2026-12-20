@@ -58,7 +58,10 @@ pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), Strin
     fs::write(&tmp, json).map_err(|e| format!("Failed to write temp settings: {e}"))?;
     fs::rename(&tmp, path).or_else(|_| {
         let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).map_err(|e| format!("Failed to commit settings: {e}"))
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed to commit settings: {e}")
+        })
     })
 }
 

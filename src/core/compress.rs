@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
@@ -13,12 +13,18 @@ use serde::{Deserialize, Serialize};
 use crate::core::ffmpeg_locator::FfmpegPaths;
 use crate::core::gpu::VideoEncoder;
 use crate::core::probe::{MediaInfo, probe_media};
-use crate::win32::apply_no_window;
+use crate::win32::{ProcessJob, apply_no_window};
 
 /// 9% bitrate headroom for 1-pass GPU rate-control accuracy & MP4 container overhead.
 pub const TARGET_SIZE_SAFETY_MARGIN: f64 = 0.09;
 pub const FALLBACK_AUDIO_BITRATE_BPS: u64 = 128_000;
 pub const MIN_VIDEO_BITRATE_KBPS: u32 = 150;
+pub const MAX_VIDEO_BITRATE_KBPS: u32 = 50_000;
+
+pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "wmv", "flv", "ts", "mts", "m2ts", "mpg", "mpeg",
+    "3gp", "ogv",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Preset {
@@ -105,7 +111,7 @@ pub fn calculate_target_video_bitrate_kbps(
     let total_bps = (usable_bytes * 8.0) / duration_secs;
     let video_bps = (total_bps - audio_bitrate_bps as f64).max(0.0);
     let kbps = (video_bps / 1000.0).floor() as u32;
-    Ok(kbps.max(MIN_VIDEO_BITRATE_KBPS))
+    Ok(kbps.clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -238,6 +244,11 @@ pub fn finalize_output(
         .map_err(|e| format!("Failed reading compressed file size: {e}"))?
         .len();
 
+    if output_size == 0 {
+        let _ = fs::remove_file(temp_path);
+        return Err("FFmpeg produced an empty output file.".into());
+    }
+
     if output_size >= original_size && original_size > 0 {
         let _ = fs::remove_file(temp_path);
         return Ok(FinalizeResult::Overshoot {
@@ -265,6 +276,11 @@ pub fn build_ffmpeg_args(
     encoder: VideoEncoder,
 ) -> Result<Vec<OsString>, String> {
     let audio_strategy = choose_audio_strategy(info);
+    let video_map = info
+        .video_stream_index
+        .map(|idx| format!("0:{idx}"))
+        .unwrap_or_else(|| "0:v:0".into());
+
     let mut args: Vec<OsString> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -273,7 +289,7 @@ pub fn build_ffmpeg_args(
         "-i".into(),
         input.as_os_str().to_os_string(),
         "-map".into(),
-        "0:v:0".into(),
+        video_map.into(),
     ];
 
     if info.has_audio {
@@ -392,24 +408,132 @@ pub fn is_supported_video_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "mp4"
-            | "mov"
-            | "mkv"
-            | "webm"
-            | "avi"
-            | "m4v"
-            | "wmv"
-            | "flv"
-            | "ts"
-            | "mts"
-            | "m2ts"
-            | "mpg"
-            | "mpeg"
-            | "3gp"
-            | "ogv"
-    )
+    SUPPORTED_VIDEO_EXTENSIONS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
+#[derive(Debug)]
+struct ActiveProcess {
+    child: Child,
+    job: Option<ProcessJob>,
+}
+
+/// Shared cancellation & cleanup handle that kills `ffmpeg` (and its process tree) immediately
+/// and ensures temp files are removed on cancel or window close.
+#[derive(Debug, Default)]
+pub struct CompressionControl {
+    cancelled: AtomicBool,
+    active: Mutex<Option<ActiveProcess>>,
+    temp_path: Mutex<Option<PathBuf>>,
+    done_lock: Mutex<bool>,
+    done_cvar: Condvar,
+}
+
+impl CompressionControl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Request cancellation and kill any active FFmpeg process tree immediately.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.kill_child();
+    }
+
+    /// Kill any active FFmpeg process tree, wait briefly for worker cleanup, and remove any
+    /// lingering temporary file before the application exits.
+    pub fn cancel_and_cleanup(&self, wait_timeout: Duration) {
+        self.cancel();
+        if let Ok(mut done) = self.done_lock.lock() {
+            let deadline = Instant::now() + wait_timeout;
+            while !*done {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let Ok((guard, wait_res)) = self.done_cvar.wait_timeout(done, remaining) else {
+                    break;
+                };
+                done = guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+        }
+        // Best-effort fallback if the worker was still exiting when timeout elapsed.
+        if let Ok(mut guard) = self.active.lock()
+            && let Some(mut active) = guard.take()
+        {
+            if let Some(ref job) = active.job {
+                job.terminate();
+            }
+            let _ = active.child.kill();
+            let _ = active.child.wait();
+        }
+        self.remove_temp_if_present();
+    }
+
+    fn kill_child(&self) {
+        if let Ok(mut guard) = self.active.lock()
+            && let Some(ref mut active) = *guard
+        {
+            if let Some(ref job) = active.job {
+                job.terminate();
+            }
+            let _ = active.child.kill();
+        }
+    }
+
+    fn set_temp_path(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.temp_path.lock() {
+            *guard = Some(path);
+        }
+    }
+
+    fn clear_temp_path(&self) {
+        if let Ok(mut guard) = self.temp_path.lock() {
+            *guard = None;
+        }
+    }
+
+    fn remove_temp_if_present(&self) {
+        let path = self.temp_path.lock().ok().and_then(|mut g| g.take());
+        if let Some(path) = path {
+            remove_file_with_retry(&path);
+        }
+    }
+
+    fn mark_done(&self) {
+        if let Ok(mut done) = self.done_lock.lock() {
+            *done = true;
+            self.done_cvar.notify_all();
+        }
+    }
+}
+
+fn remove_file_with_retry(path: &Path) {
+    for attempt in 0..20 {
+        match fs::remove_file(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 19 => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => return,
+        }
+    }
+}
+
+struct JobDoneGuard(Arc<CompressionControl>);
+
+impl Drop for JobDoneGuard {
+    fn drop(&mut self) {
+        self.0.remove_temp_if_present();
+        self.0.mark_done();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -438,14 +562,20 @@ pub fn start_compression(
     input: PathBuf,
     preset: Preset,
     encoder: VideoEncoder,
-    cancel: Arc<AtomicBool>,
+    control: Arc<CompressionControl>,
 ) -> Receiver<CompressEvent> {
     let (tx, rx) = async_channel::unbounded();
-    let _ = std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("slimvid-compress".into())
-        .spawn(move || {
-            run_compression_job(paths, input, preset, encoder, cancel, tx);
+        .spawn({
+            let control = Arc::clone(&control);
+            move || {
+                run_compression_job(paths, input, preset, encoder, control, tx);
+            }
         });
+    if spawn_res.is_err() {
+        control.mark_done();
+    }
     rx
 }
 
@@ -454,11 +584,12 @@ fn run_compression_job(
     input: PathBuf,
     preset: Preset,
     encoder: VideoEncoder,
-    cancel: Arc<AtomicBool>,
+    control: Arc<CompressionControl>,
     tx: async_channel::Sender<CompressEvent>,
 ) {
+    let _done_guard = JobDoneGuard(Arc::clone(&control));
     let started = Instant::now();
-    if cancel.load(Ordering::Relaxed) {
+    if control.is_cancelled() {
         let _ = tx.send_blocking(CompressEvent::Cancelled);
         return;
     }
@@ -476,7 +607,7 @@ fn run_compression_job(
         duration_secs: info.duration_secs,
     });
 
-    if cancel.load(Ordering::Relaxed) {
+    if control.is_cancelled() {
         let _ = tx.send_blocking(CompressEvent::Cancelled);
         return;
     }
@@ -498,6 +629,8 @@ fn run_compression_job(
         }
     };
 
+    control.set_temp_path(temp_output.clone());
+
     let mut cmd = Command::new(&paths.ffmpeg);
     apply_no_window(&mut cmd);
     cmd.args(&args)
@@ -512,6 +645,7 @@ fn run_compression_job(
             return;
         }
     };
+    let job = ProcessJob::assign_child(&child);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -525,32 +659,18 @@ fn run_compression_job(
         buf
     });
 
-    let child_arc: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(Some(child)));
-    let finished = Arc::new(AtomicBool::new(false));
-
-    // Watchdog kills ffmpeg immediately when the user cancels.
-    let watchdog_child = Arc::clone(&child_arc);
-    let watchdog_cancel = Arc::clone(&cancel);
-    let watchdog_done = Arc::clone(&finished);
-    let watchdog = std::thread::spawn(move || {
-        while !watchdog_done.load(Ordering::Relaxed) {
-            if watchdog_cancel.load(Ordering::Relaxed) {
-                if let Ok(mut guard) = watchdog_child.lock()
-                    && let Some(ref mut c) = *guard
-                {
-                    let _ = c.kill();
-                }
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    });
+    if let Ok(mut guard) = control.active.lock() {
+        *guard = Some(ActiveProcess { child, job });
+    }
+    if control.is_cancelled() {
+        control.kill_child();
+    }
 
     if let Some(out) = stdout {
         let mut parser = ProgressParser::new(info.duration_secs);
         let reader = BufReader::new(out);
         for line in reader.lines().map_while(Result::ok) {
-            if cancel.load(Ordering::Relaxed) {
+            if control.is_cancelled() {
                 break;
             }
             if let Some(snap) = parser.parse_line(&line) {
@@ -559,25 +679,27 @@ fn run_compression_job(
         }
     }
 
-    finished.store(true, Ordering::Relaxed);
-    let _ = watchdog.join();
-
-    let status = child_arc
+    let status = control
+        .active
         .lock()
         .ok()
         .and_then(|mut g| g.take())
-        .and_then(|mut c| c.wait().ok());
+        .and_then(|mut active| {
+            let st = active.child.wait().ok();
+            drop(active.job);
+            st
+        });
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
-    if cancel.load(Ordering::Relaxed) {
-        let _ = fs::remove_file(&temp_output);
+    if control.is_cancelled() {
+        control.remove_temp_if_present();
         let _ = tx.send_blocking(CompressEvent::Cancelled);
         return;
     }
 
     let ok = status.is_some_and(|s| s.success());
     if !ok {
-        let _ = fs::remove_file(&temp_output);
+        control.remove_temp_if_present();
         let detail = stderr_text.trim();
         let msg = if detail.is_empty() {
             "FFmpeg compression failed.".into()
@@ -594,6 +716,7 @@ fn run_compression_job(
             original_size,
             output_size,
         }) => {
+            control.clear_temp_path();
             let _ = tx.send_blocking(CompressEvent::Done {
                 output_path,
                 original_size,
@@ -605,13 +728,14 @@ fn run_compression_job(
             original_size,
             output_size,
         }) => {
+            control.clear_temp_path();
             let _ = tx.send_blocking(CompressEvent::Overshoot {
                 original_size,
                 output_size,
             });
         }
         Err(err) => {
-            let _ = fs::remove_file(&temp_output);
+            control.remove_temp_if_present();
             let _ = tx.send_blocking(CompressEvent::Failed(err));
         }
     }
@@ -625,6 +749,7 @@ mod tests {
         MediaInfo {
             duration_secs: 60.0,
             file_size_bytes: 50_000_000,
+            video_stream_index: Some(0),
             video_codec: Some("h264".into()),
             width: Some(1920),
             height: Some(1080),
@@ -635,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_calculation_applies_safety_margin_and_floor() {
+    fn bitrate_calculation_applies_safety_margin_floor_and_ceiling() {
         // 10 MB over 60s with 9% safety margin => 9,100,000 bytes * 8 / 60 = 1,213,333 bps
         // minus 128,000 bps audio = 1,085,333 bps => 1085 kbps
         let kbps = calculate_target_video_bitrate_kbps(10_000_000, 60.0, 128_000).unwrap();
@@ -644,6 +769,10 @@ mod tests {
         // Very long video clamps to MIN_VIDEO_BITRATE_KBPS instead of going negative/zero
         let floor = calculate_target_video_bitrate_kbps(10_000_000, 3600.0, 128_000).unwrap();
         assert_eq!(floor, MIN_VIDEO_BITRATE_KBPS);
+
+        // Ultra-short video clamps to MAX_VIDEO_BITRATE_KBPS so encoders don't reject absurd rates
+        let ceil = calculate_target_video_bitrate_kbps(25_000_000, 0.05, 128_000).unwrap();
+        assert_eq!(ceil, MAX_VIDEO_BITRATE_KBPS);
 
         // Zero duration fails cleanly
         assert!(calculate_target_video_bitrate_kbps(10_000_000, 0.0, 128_000).is_err());
@@ -700,6 +829,12 @@ mod tests {
 
         let input = dir.join("clip.mov");
         fs::write(&input, vec![0u8; 1000]).unwrap();
+
+        // Case 0: empty (0-byte) output is rejected and temp deleted
+        let tmp0 = dir.join(".tmp0.mp4");
+        fs::write(&tmp0, b"").unwrap();
+        assert!(finalize_output(&tmp0, &input, 1000).is_err());
+        assert!(!tmp0.exists());
 
         // Case 1: output >= original => temp deleted, Overshoot returned
         let tmp1 = dir.join(".tmp1.mp4");
@@ -772,6 +907,32 @@ mod tests {
     }
 
     #[test]
+    fn build_args_respects_video_stream_index_audioless_and_non_ascii_paths() {
+        let mut info = sample_info(None, false);
+        info.video_stream_index = Some(2);
+        let input = Path::new(r"C:\テスト フォルダ\日本語 動画 (1).mp4");
+        let tmp = Path::new(r"C:\テスト フォルダ\.tmp.mp4");
+        let args: Vec<String> =
+            build_ffmpeg_args(input, tmp, &info, Preset::Balanced, VideoEncoder::CpuX264)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+
+        let map_pos = args.iter().position(|a| a == "-map").unwrap();
+        assert_eq!(args[map_pos + 1], "0:2");
+        assert!(args.contains(&"-an".to_string()));
+        assert!(!args.contains(&"0:a:0?".to_string()));
+        assert!(args.contains(&input.to_string_lossy().into_owned()));
+
+        let out = unique_output_path(input);
+        assert_eq!(
+            out.file_name().unwrap().to_string_lossy(),
+            "日本語 動画 (1)_compressed.mp4"
+        );
+    }
+
+    #[test]
     fn e2e_smoke_test_with_local_ffmpeg_if_installed() {
         let Some(paths) = crate::core::ffmpeg_locator::locate_ffmpeg(None) else {
             return;
@@ -781,9 +942,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // Synthesize a 2s 640x360 noisy clip with PCM audio in MKV so it is large and exercises
-        // both video compression and non-AAC/MP3 audio fallback -> AAC 128k.
-        let src = dir.join("sample_input.mkv");
+        // Synthesize a 2s 640x360 noisy clip with PCM audio in MKV (with non-ASCII filename)
+        // so it exercises video compression, non-ASCII paths, and non-AAC audio fallback -> AAC 128k.
+        let src = dir.join("テスト sample_input.mkv");
         let mut gen_cmd = Command::new(&paths.ffmpeg);
         apply_no_window(&mut gen_cmd);
         let gen_ok = gen_cmd
@@ -816,8 +977,8 @@ mod tests {
         assert!(gen_ok, "failed generating synthetic test clip");
 
         let encoder = crate::core::gpu::detect_best_encoder(&paths.ffmpeg);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let rx = start_compression(paths.clone(), src.clone(), Preset::Balanced, encoder, cancel);
+        let control = CompressionControl::new();
+        let rx = start_compression(paths.clone(), src.clone(), Preset::Balanced, encoder, control);
 
         let mut saw_probed = false;
         let mut saw_progress = false;
@@ -855,6 +1016,59 @@ mod tests {
         assert_eq!(out_info.video_codec.as_deref(), Some("h264"));
         assert_eq!(out_info.audio_codec.as_deref(), Some("aac"));
         assert!(out_info.duration_secs >= 1.8);
+
+        // Verify cancel_and_cleanup kills an active FFmpeg job and leaves zero temp files behind.
+        let long_src = dir.join("cancel_target.mkv");
+        let mut gen_long = Command::new(&paths.ffmpeg);
+        apply_no_window(&mut gen_long);
+        let long_ok = gen_long
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=10:size=1280x720:rate=30",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "0",
+                "-preset",
+                "ultrafast",
+                "-an",
+            ])
+            .arg(&long_src)
+            .status()
+            .expect("spawn ffmpeg for cancel test")
+            .success();
+        assert!(long_ok, "failed generating cancel test clip");
+
+        let cancel_ctrl = CompressionControl::new();
+        let cancel_rx = start_compression(
+            paths.clone(),
+            long_src.clone(),
+            Preset::Balanced,
+            VideoEncoder::CpuX264,
+            Arc::clone(&cancel_ctrl),
+        );
+        // Wait until probing completes and ffmpeg starts running, then simulate window close.
+        while let Ok(ev) = cancel_rx.recv_blocking() {
+            if matches!(ev, CompressEvent::Progress(_)) {
+                cancel_ctrl.cancel_and_cleanup(Duration::from_secs(3));
+                break;
+            }
+        }
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("_slimvid_tmp_"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "expected no leftover temp files, found: {leftover_tmps:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

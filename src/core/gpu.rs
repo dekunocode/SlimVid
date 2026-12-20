@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
 use serde::{Deserialize, Serialize};
 
-use crate::win32::apply_no_window;
+use crate::win32::{ProcessJob, apply_no_window};
+
+const ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoEncoder {
@@ -71,7 +74,36 @@ pub fn test_encoder(ffmpeg: &Path, encoder: VideoEncoder) -> bool {
     .stdout(Stdio::null())
     .stderr(Stdio::null());
 
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let job = ProcessJob::assign_child(&child);
+    let deadline = Instant::now() + ENCODER_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    if let Some(ref j) = job {
+                        j.terminate();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                if let Some(ref j) = job {
+                    j.terminate();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Detect the fastest working H.264 encoder: NVENC -> QSV -> AMF -> CPU libx264.

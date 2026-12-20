@@ -10,6 +10,8 @@ use async_channel::Receiver;
 pub const FFMPEG_DOWNLOAD_URL: &str =
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 pub const FFMPEG_SOURCE_LABEL: &str = "gyan.dev — ffmpeg-release-essentials.zip";
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
 #[cfg(target_os = "windows")]
 const FFMPEG_BIN: &str = "ffmpeg.exe";
@@ -133,6 +135,7 @@ pub fn start_ffmpeg_download(cancel: Arc<AtomicBool>) -> Receiver<DownloadEvent>
     rx
 }
 
+#[derive(Debug)]
 enum DownloadErr {
     Cancelled,
     Message(String),
@@ -152,7 +155,8 @@ fn download_and_extract(
 
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(60)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(Duration::from_secs(900)))
         .build();
     let agent: ureq::Agent = config.into();
 
@@ -163,6 +167,13 @@ fn download_and_extract(
         .map_err(|e| DownloadErr::Message(format!("Download request failed: {e}")))?;
 
     let total = response.body().content_length();
+    if let Some(len) = total
+        && len > MAX_DOWNLOAD_BYTES
+    {
+        return Err(DownloadErr::Message(format!(
+            "Download exceeds safety limit ({len} bytes)."
+        )));
+    }
     let mut reader = response.into_body().into_reader();
     let mut file = File::create(&zip_tmp)
         .map_err(|e| DownloadErr::Message(format!("Failed to create temp ZIP: {e}")))?;
@@ -181,9 +192,14 @@ fn download_and_extract(
         if n == 0 {
             break;
         }
+        downloaded = downloaded.saturating_add(n as u64);
+        if downloaded > MAX_DOWNLOAD_BYTES {
+            return Err(DownloadErr::Message(
+                "Download exceeded maximum allowed archive size.".into(),
+            ));
+        }
         file.write_all(&buf[..n])
             .map_err(|e| DownloadErr::Message(format!("Failed writing ZIP: {e}")))?;
-        downloaded += n as u64;
 
         if last_emit.elapsed() >= Duration::from_millis(60) {
             let _ = tx.send_blocking(DownloadEvent::Progress {
@@ -222,11 +238,16 @@ fn extract_binaries_from_zip(
     let mut archive = zip::ZipArchive::new(zip_file)
         .map_err(|e| DownloadErr::Message(format!("Invalid ZIP archive: {e}")))?;
 
-    let mut extracted_ffmpeg = false;
-    let mut extracted_ffprobe = false;
-
+    let pid = std::process::id();
     let ffmpeg_dest = bin_dir.join(FFMPEG_BIN);
     let ffprobe_dest = bin_dir.join(FFPROBE_BIN);
+    let ffmpeg_tmp = bin_dir.join(format!("{FFMPEG_BIN}.{pid}.tmp"));
+    let ffprobe_tmp = bin_dir.join(format!("{FFPROBE_BIN}.{pid}.tmp"));
+    let _ffmpeg_guard = TempFileGuard(ffmpeg_tmp.clone());
+    let _ffprobe_guard = TempFileGuard(ffprobe_tmp.clone());
+
+    let mut extracted_ffmpeg = false;
+    let mut extracted_ffprobe = false;
 
     for i in 0..archive.len() {
         if cancel.load(Ordering::Relaxed) {
@@ -235,27 +256,37 @@ fn extract_binaries_from_zip(
         let mut entry = archive
             .by_index(i)
             .map_err(|e| DownloadErr::Message(format!("Failed reading ZIP entry: {e}")))?;
-        if entry.is_dir() {
+        if entry.is_dir() || entry.is_symlink() {
             continue;
         }
 
-        let name = entry.name().replace('\\', "/");
-        let file_name = name.rsplit('/').next().unwrap_or("");
-        let target = if file_name.eq_ignore_ascii_case(FFMPEG_BIN) {
-            Some((&ffmpeg_dest, &mut extracted_ffmpeg))
-        } else if file_name.eq_ignore_ascii_case(FFPROBE_BIN) {
-            Some((&ffprobe_dest, &mut extracted_ffprobe))
+        // Reject Zip Slip / path traversal or absolute paths inside archive.
+        let Some(safe_path) = entry.enclosed_name() else {
+            continue;
+        };
+        let Some(file_name) = safe_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+
+        let target = if !extracted_ffmpeg && file_name.eq_ignore_ascii_case(FFMPEG_BIN) {
+            Some((&ffmpeg_tmp, &mut extracted_ffmpeg))
+        } else if !extracted_ffprobe && file_name.eq_ignore_ascii_case(FFPROBE_BIN) {
+            Some((&ffprobe_tmp, &mut extracted_ffprobe))
         } else {
             None
         };
 
-        if let Some((dest, flag)) = target {
-            let tmp = dest.with_extension("exe.tmp");
-            let _guard = TempFileGuard(tmp.clone());
-            let mut out = File::create(&tmp).map_err(|e| {
-                DownloadErr::Message(format!("Failed creating {}: {e}", dest.display()))
+        if let Some((tmp_dest, flag)) = target {
+            if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
+                return Err(DownloadErr::Message(format!(
+                    "Archive entry {file_name} exceeds safety size limit."
+                )));
+            }
+            let mut out = File::create(tmp_dest).map_err(|e| {
+                DownloadErr::Message(format!("Failed creating {}: {e}", tmp_dest.display()))
             })?;
             let mut buf = [0u8; 64 * 1024];
+            let mut written: u64 = 0;
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(DownloadErr::Cancelled);
@@ -266,17 +297,22 @@ fn extract_binaries_from_zip(
                 if n == 0 {
                     break;
                 }
+                written = written.saturating_add(n as u64);
+                if written > MAX_EXTRACTED_BINARY_BYTES {
+                    return Err(DownloadErr::Message(format!(
+                        "Extracted {file_name} exceeded safety size limit."
+                    )));
+                }
                 out.write_all(&buf[..n])
                     .map_err(|e| DownloadErr::Message(format!("Extraction write error: {e}")))?;
             }
             out.flush()
                 .map_err(|e| DownloadErr::Message(format!("Extraction flush error: {e}")))?;
-            drop(out);
-
-            let _ = fs::remove_file(dest);
-            fs::rename(&tmp, dest).map_err(|e| {
-                DownloadErr::Message(format!("Failed installing {}: {e}", dest.display()))
-            })?;
+            if written == 0 {
+                return Err(DownloadErr::Message(format!(
+                    "Archive entry {file_name} is empty."
+                )));
+            }
             *flag = true;
         }
 
@@ -285,16 +321,36 @@ fn extract_binaries_from_zip(
         }
     }
 
-    if extracted_ffmpeg && extracted_ffprobe {
-        Ok(FfmpegPaths {
-            ffmpeg: ffmpeg_dest,
-            ffprobe: ffprobe_dest,
-        })
-    } else {
-        Err(DownloadErr::Message(
-            "Downloaded archive did not contain both ffmpeg.exe and ffprobe.exe.".into(),
-        ))
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadErr::Cancelled);
     }
+
+    if !(extracted_ffmpeg && extracted_ffprobe) {
+        return Err(DownloadErr::Message(
+            "Downloaded archive did not contain both ffmpeg.exe and ffprobe.exe.".into(),
+        ));
+    }
+
+    // Commit both staged binaries only after both extracted cleanly.
+    replace_file(&ffmpeg_tmp, &ffmpeg_dest)?;
+    if let Err(e) = replace_file(&ffprobe_tmp, &ffprobe_dest) {
+        let _ = fs::remove_file(&ffmpeg_dest);
+        return Err(e);
+    }
+
+    Ok(FfmpegPaths {
+        ffmpeg: ffmpeg_dest,
+        ffprobe: ffprobe_dest,
+    })
+}
+
+fn replace_file(src: &Path, dest: &Path) -> Result<(), DownloadErr> {
+    fs::rename(src, dest).or_else(|_| {
+        let _ = fs::remove_file(dest);
+        fs::rename(src, dest).map_err(|e| {
+            DownloadErr::Message(format!("Failed installing {}: {e}", dest.display()))
+        })
+    })
 }
 
 struct TempFileGuard(PathBuf);
@@ -326,6 +382,67 @@ mod tests {
         // Selecting ffmpeg.exe directly should resolve its parent dir.
         let via_file = locate_in_dir(&dir.join(FFMPEG_BIN)).unwrap();
         assert_eq!(via_file, found);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_zip(zip_path: &Path, entries: &[(&str, &[u8])]) {
+        use zip::write::SimpleFileOptions;
+        let file = File::create(zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, data) in entries {
+            writer.start_file(*name, SimpleFileOptions::default()).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn zip_extract_rejects_traversal_and_keeps_bin_dir_clean_on_partial_archive() {
+        let dir = std::env::temp_dir().join(format!("slimvid_zip_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 1. Archive with Zip Slip traversal entries and no safe binaries must fail cleanly.
+        let bad_zip = dir.join("traversal.zip");
+        write_test_zip(
+            &bad_zip,
+            &[
+                (&format!("../{FFMPEG_BIN}"), b"evil-ffmpeg"),
+                (&format!("../../{FFPROBE_BIN}"), b"evil-ffprobe"),
+            ],
+        );
+        assert!(extract_binaries_from_zip(&bad_zip, &bin_dir, &cancel).is_err());
+        assert!(!bin_dir.join(FFMPEG_BIN).exists());
+        assert!(!dir.join(FFMPEG_BIN).exists());
+
+        // 2. Partial archive (only ffmpeg, missing ffprobe) must NOT leave orphan ffmpeg in bin_dir.
+        let partial_zip = dir.join("partial.zip");
+        write_test_zip(
+            &partial_zip,
+            &[(&format!("ffmpeg-7.1/bin/{FFMPEG_BIN}"), b"real-ffmpeg")],
+        );
+        assert!(extract_binaries_from_zip(&partial_zip, &bin_dir, &cancel).is_err());
+        assert!(!bin_dir.join(FFMPEG_BIN).exists());
+        assert!(!bin_dir.join(FFPROBE_BIN).exists());
+
+        // 3. Valid archive extracts both binaries and leaves no .tmp files.
+        let good_zip = dir.join("good.zip");
+        write_test_zip(
+            &good_zip,
+            &[
+                (&format!("../{FFMPEG_BIN}"), b"evil-ignored"),
+                (&format!("ffmpeg-7.1/bin/{FFMPEG_BIN}"), b"good-ffmpeg"),
+                (&format!("ffmpeg-7.1/bin/{FFPROBE_BIN}"), b"good-ffprobe"),
+            ],
+        );
+        let paths = extract_binaries_from_zip(&good_zip, &bin_dir, &cancel).unwrap();
+        assert_eq!(fs::read(&paths.ffmpeg).unwrap(), b"good-ffmpeg");
+        assert_eq!(fs::read(&paths.ffprobe).unwrap(), b"good-ffprobe");
+        let entries: Vec<_> = fs::read_dir(&bin_dir).unwrap().collect();
+        assert_eq!(entries.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
