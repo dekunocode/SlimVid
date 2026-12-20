@@ -126,6 +126,7 @@ pub struct ProgressSnapshot {
 pub struct ProgressParser {
     duration_us: f64,
     out_time_us: Option<i64>,
+    saw_out_time_us: bool,
     speed_x: Option<f64>,
 }
 
@@ -134,6 +135,7 @@ impl ProgressParser {
         Self {
             duration_us: (duration_secs.max(0.001)) * 1_000_000.0,
             out_time_us: None,
+            saw_out_time_us: false,
             speed_x: None,
         }
     }
@@ -150,11 +152,12 @@ impl ProgressParser {
                     && us >= 0
                 {
                     self.out_time_us = Some(us);
+                    self.saw_out_time_us = true;
                 }
             }
             "out_time_ms" => {
-                // FFmpeg writes microseconds into out_time_ms too; use only as fallback.
-                if self.out_time_us.is_none()
+                // FFmpeg writes microseconds into out_time_ms too; use only when out_time_us is absent.
+                if !self.saw_out_time_us
                     && let Ok(us) = val.parse::<i64>()
                     && us >= 0
                 {
@@ -819,6 +822,16 @@ mod tests {
         let done = parser.parse_line("progress=end").unwrap();
         assert!((done.fraction - 1.0).abs() < 1e-6);
         assert_eq!(done.eta_secs, Some(0.0));
+
+        // out_time_ms-only fallback must keep advancing across multiple progress blocks
+        let mut ms_parser = ProgressParser::new(20.0);
+        assert!(ms_parser.parse_line("out_time_ms=4000000").is_none());
+        let first = ms_parser.parse_line("progress=continue").unwrap();
+        assert!((first.fraction - 0.2).abs() < 1e-4);
+
+        assert!(ms_parser.parse_line("out_time_ms=12000000").is_none());
+        let second = ms_parser.parse_line("progress=continue").unwrap();
+        assert!((second.fraction - 0.6).abs() < 1e-4);
     }
 
     #[test]

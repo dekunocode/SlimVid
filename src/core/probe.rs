@@ -48,6 +48,12 @@ struct FfprobeDisposition {
     attached_pic: Option<u8>,
 }
 
+fn parse_positive_f64(value: Option<&str>) -> Option<f64> {
+    value
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
 pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<MediaInfo, String> {
     let parsed: FfprobeOutput =
         serde_json::from_str(json).map_err(|e| format!("Failed to parse ffprobe output: {e}"))?;
@@ -66,19 +72,10 @@ pub fn parse_ffprobe_json(json: &str, fallback_file_size: u64) -> Result<MediaIn
         .iter()
         .find(|s| s.codec_type.as_deref() == Some("audio"));
 
-    let duration_secs = parsed
-        .format
-        .as_ref()
-        .and_then(|f| f.duration.as_deref())
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| {
-            video_stream
-                .duration
-                .as_deref()
-                .and_then(|s| s.parse::<f64>().ok())
-        })
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .ok_or_else(|| "Could not determine video duration from ffprobe.".to_string())?;
+    let duration_secs =
+        parse_positive_f64(parsed.format.as_ref().and_then(|f| f.duration.as_deref()))
+            .or_else(|| parse_positive_f64(video_stream.duration.as_deref()))
+            .ok_or_else(|| "Could not determine video duration from ffprobe.".to_string())?;
 
     let file_size_bytes = parsed
         .format
@@ -217,6 +214,21 @@ mod tests {
         assert_eq!(info.width, Some(1280));
         assert!(!info.has_audio);
         assert_eq!(info.audio_codec, None);
+
+        // Zero format.duration should fall back to positive video stream duration.
+        let zero_fmt = r#"{
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "duration": "8.5"
+                }
+            ],
+            "format": { "duration": "0.000000" }
+        }"#;
+        let info2 = parse_ffprobe_json(zero_fmt, 512).unwrap();
+        assert!((info2.duration_secs - 8.5).abs() < 1e-6);
     }
 
     #[test]

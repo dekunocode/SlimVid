@@ -180,7 +180,7 @@ fn download_and_extract(
 
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_emit: Option<Instant> = None;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -201,13 +201,13 @@ fn download_and_extract(
         file.write_all(&buf[..n])
             .map_err(|e| DownloadErr::Message(format!("Failed writing ZIP: {e}")))?;
 
-        if last_emit.elapsed() >= Duration::from_millis(60) {
+        if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(60)) {
             let _ = tx.send_blocking(DownloadEvent::Progress {
                 downloaded,
                 total,
                 phase: DownloadPhase::Downloading,
             });
-            last_emit = Instant::now();
+            last_emit = Some(Instant::now());
         }
     }
 
