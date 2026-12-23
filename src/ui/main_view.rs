@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,12 +21,18 @@ use crate::core::gpu::{VideoEncoder, detect_best_encoder_async};
 use crate::core::{format_bytes, format_duration};
 use crate::settings::{AppSettings, save_settings};
 use crate::ui::theme::{Theme, ThemeMode};
-use crate::win32::{HwndHandle, extract_hwnd, read_clipboard_files, reveal_in_explorer};
+use crate::win32::{
+    HwndHandle, TaskbarProgress, TaskbarState, extract_hwnd, flash_window_if_background,
+    read_clipboard_files, reveal_in_explorer, set_window_title, write_clipboard_files,
+};
 
-actions!(slimvid, [PasteFiles]);
+actions!(slimvid, [PasteFiles, CopyOutput]);
 
 pub fn register_key_bindings(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("ctrl-v", PasteFiles, Some("SlimVidMain"))]);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-v", PasteFiles, Some("SlimVidMain")),
+        KeyBinding::new("ctrl-c", CopyOutput, Some("SlimVidMain")),
+    ]);
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +45,71 @@ enum SetupState {
         total: Option<u64>,
         phase: DownloadPhase,
         cancel: Arc<AtomicBool>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ActiveBatch {
+    all_inputs: Vec<PathBuf>,
+    pending: VecDeque<PathBuf>,
+    completed_count: usize,
+    output_paths: Vec<PathBuf>,
+    total_original_size: u64,
+    total_output_size: u64,
+    total_elapsed_secs: f64,
+    compressed_count: usize,
+    overshoot_count: usize,
+    failed_count: usize,
+    preset: Preset,
+}
+
+impl ActiveBatch {
+    fn new(mut inputs: Vec<PathBuf>, preset: Preset) -> Option<(Self, PathBuf)> {
+        if inputs.is_empty() {
+            return None;
+        }
+        let all_inputs = inputs.clone();
+        let first = inputs.remove(0);
+        let batch = Self {
+            all_inputs,
+            pending: VecDeque::from(inputs),
+            completed_count: 0,
+            output_paths: Vec::new(),
+            total_original_size: 0,
+            total_output_size: 0,
+            total_elapsed_secs: 0.0,
+            compressed_count: 0,
+            overshoot_count: 0,
+            failed_count: 0,
+            preset,
+        };
+        Some((batch, first))
+    }
+
+    fn total(&self) -> usize {
+        self.all_inputs.len()
+    }
+
+    fn current_index(&self) -> usize {
+        (self.completed_count + 1).min(self.total())
+    }
+
+    fn enqueue(&mut self, more: Vec<PathBuf>) {
+        self.all_inputs.extend(more.iter().cloned());
+        self.pending.extend(more);
+    }
+}
+
+enum BatchJobResult {
+    Done {
+        output_path: PathBuf,
+        original_size: u64,
+        output_size: u64,
+        elapsed_secs: f64,
+    },
+    Overshoot {
+        original_size: u64,
+        output_size: u64,
     },
 }
 
@@ -55,17 +127,35 @@ enum JobState {
         control: Arc<CompressionControl>,
     },
     Done {
+        input_path: PathBuf,
         output_path: PathBuf,
+        used_preset: Preset,
         original_size: u64,
         output_size: u64,
         elapsed_secs: f64,
+        copied: bool,
+    },
+    BatchDone {
+        input_paths: Vec<PathBuf>,
+        output_paths: Vec<PathBuf>,
+        used_preset: Preset,
+        total_original_size: u64,
+        total_output_size: u64,
+        total_elapsed_secs: f64,
+        compressed_count: usize,
+        overshoot_count: usize,
+        failed_count: usize,
+        copied: bool,
     },
     Overshoot {
+        input_path: PathBuf,
         input_name: String,
+        used_preset: Preset,
         original_size: u64,
         output_size: u64,
     },
     Error {
+        input_path: PathBuf,
         message: String,
     },
 }
@@ -73,12 +163,15 @@ enum JobState {
 pub struct MainView {
     focus_handle: FocusHandle,
     main_hwnd: Option<HwndHandle>,
+    taskbar: Option<TaskbarProgress>,
     settings: AppSettings,
     ffmpeg: Option<FfmpegPaths>,
     encoder: Option<VideoEncoder>,
     detecting_gpu: bool,
     setup_state: SetupState,
     job_state: JobState,
+    active_batch: Option<ActiveBatch>,
+    pending_startup_paths: Vec<PathBuf>,
     is_dialog_open: bool,
 }
 
@@ -89,10 +182,16 @@ impl Focusable for MainView {
 }
 
 impl MainView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, settings: AppSettings) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        settings: AppSettings,
+        initial_paths: Vec<PathBuf>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let main_hwnd = extract_hwnd(window);
+        let taskbar = TaskbarProgress::new();
 
         let ffmpeg = locate_ffmpeg(settings.custom_ffmpeg_dir.as_deref());
         let cached_encoder = ffmpeg.as_ref().and_then(|paths| {
@@ -107,28 +206,41 @@ impl MainView {
         let mut view = Self {
             focus_handle,
             main_hwnd,
+            taskbar,
             settings,
             ffmpeg,
             encoder: cached_encoder,
             detecting_gpu: false,
             setup_state: SetupState::Idle { error: None },
             job_state: JobState::Ready { notice: None },
+            active_batch: None,
+            pending_startup_paths: Vec::new(),
             is_dialog_open: false,
         };
 
-        if view.ffmpeg.is_some() && view.encoder.is_none() {
-            view.trigger_gpu_detection(cx);
+        if view.ffmpeg.is_none() || view.encoder.is_none() {
+            view.pending_startup_paths = initial_paths;
+            if view.ffmpeg.is_some() {
+                view.trigger_gpu_detection(cx);
+            }
+        } else if !initial_paths.is_empty() {
+            view.accept_input_paths(&initial_paths, cx);
         }
 
         view
     }
 
     pub fn shutdown(&mut self) {
+        self.active_batch = None;
+        self.pending_startup_paths.clear();
         if let SetupState::Downloading { cancel, .. } = &self.setup_state {
             cancel.store(true, Ordering::Relaxed);
         }
         if let JobState::Running { control, .. } = &self.job_state {
             control.cancel_and_cleanup(Duration::from_secs(2));
+        }
+        if let (Some(hwnd), Some(tb)) = (self.main_hwnd, self.taskbar.as_ref()) {
+            tb.set(hwnd, TaskbarState::None);
         }
         save_settings(&self.settings);
     }
@@ -140,6 +252,90 @@ impl MainView {
     fn is_busy(&self) -> bool {
         matches!(self.job_state, JobState::Running { .. })
             || matches!(self.setup_state, SetupState::Downloading { .. })
+    }
+
+    fn is_cancelling(&self) -> bool {
+        matches!(
+            &self.job_state,
+            JobState::Running { control, .. } if control.is_cancelled()
+        )
+    }
+
+    fn sync_window_feedback(&self) {
+        let Some(hwnd) = self.main_hwnd else {
+            return;
+        };
+
+        let (tb_state, title) = match &self.job_state {
+            JobState::Ready { .. } => (TaskbarState::None, "SlimVid".to_string()),
+            JobState::Running { progress, .. } => {
+                let batch_info = self
+                    .active_batch
+                    .as_ref()
+                    .filter(|b| b.total() > 1)
+                    .map(|b| (b.current_index(), b.total(), b.completed_count));
+
+                match progress {
+                    Some(snap) => {
+                        let overall_frac = match batch_info {
+                            Some((_, total, completed)) => {
+                                ((completed as f64 + snap.fraction as f64) / total as f64)
+                                    .clamp(0.0, 1.0)
+                            }
+                            None => f64::from(snap.fraction).clamp(0.0, 1.0),
+                        };
+                        let pct = (overall_frac * 100.0).round() as u32;
+                        let title = match batch_info {
+                            Some((idx, total, _)) => format!("SlimVid ({idx}/{total}) — {pct}%"),
+                            None => format!("SlimVid — {pct}%"),
+                        };
+                        (
+                            TaskbarState::Normal {
+                                completed: (overall_frac * 1000.0).round() as u64,
+                                total: 1000,
+                            },
+                            title,
+                        )
+                    }
+                    None => {
+                        let title = match batch_info {
+                            Some((idx, total, _)) => format!("SlimVid ({idx}/{total}) — Working..."),
+                            None => "SlimVid — Working...".to_string(),
+                        };
+                        (TaskbarState::Indeterminate, title)
+                    }
+                }
+            }
+            JobState::Done { .. } => (TaskbarState::None, "SlimVid — Done".to_string()),
+            JobState::BatchDone {
+                compressed_count,
+                failed_count,
+                ..
+            } => {
+                if *compressed_count > 0 {
+                    (TaskbarState::None, "SlimVid — Done".to_string())
+                } else if *failed_count > 0 {
+                    (TaskbarState::Error, "SlimVid — Failed".to_string())
+                } else {
+                    (TaskbarState::Paused, "SlimVid — Original Kept".to_string())
+                }
+            }
+            JobState::Overshoot { .. } => {
+                (TaskbarState::Paused, "SlimVid — Original Kept".to_string())
+            }
+            JobState::Error { .. } => (TaskbarState::Error, "SlimVid — Failed".to_string()),
+        };
+
+        if let Some(tb) = self.taskbar.as_ref() {
+            tb.set(hwnd, tb_state);
+        }
+        set_window_title(hwnd, &title);
+    }
+
+    fn notify_background_complete(&self) {
+        if let Some(hwnd) = self.main_hwnd {
+            flash_window_if_background(hwnd);
+        }
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -177,6 +373,10 @@ impl MainView {
                 view.settings.cached_encoder = Some(detected);
                 view.settings.cached_ffmpeg_path = Some(ffmpeg_str);
                 save_settings(&view.settings);
+                if !view.pending_startup_paths.is_empty() && !view.is_busy() {
+                    let pending = std::mem::take(&mut view.pending_startup_paths);
+                    view.accept_input_paths(&pending, cx);
+                }
                 cx.notify();
             });
         })
@@ -315,18 +515,25 @@ impl MainView {
         cx.notify();
 
         let mut dialog = rfd::AsyncFileDialog::new()
-            .set_title("Select video to compress")
+            .set_title("Select video(s) to compress")
             .add_filter("Video files", SUPPORTED_VIDEO_EXTENSIONS);
         if let Some(hwnd) = self.main_hwnd.as_ref() {
             dialog = dialog.set_parent(hwnd);
         }
 
         cx.spawn(async move |this, cx| {
-            let picked = dialog.pick_file().await.map(|h| h.path().to_path_buf());
+            let picked = dialog.pick_files().await.map(|handles| {
+                handles
+                    .into_iter()
+                    .map(|h| h.path().to_path_buf())
+                    .collect::<Vec<_>>()
+            });
             let _ = this.update(cx, |view, cx| {
                 view.is_dialog_open = false;
-                if let Some(path) = picked {
-                    view.accept_input_paths(&[path], cx);
+                if let Some(paths) = picked
+                    && !paths.is_empty()
+                {
+                    view.accept_input_paths(&paths, cx);
                 }
                 cx.notify();
             });
@@ -335,52 +542,242 @@ impl MainView {
     }
 
     fn on_paste_files(&mut self, _: &PasteFiles, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.ffmpeg.is_none() || self.is_busy() || self.is_dialog_open {
+        if self.ffmpeg.is_none()
+            || matches!(self.setup_state, SetupState::Downloading { .. })
+            || self.is_dialog_open
+            || self.is_cancelling()
+        {
             return;
         }
         let files = read_clipboard_files();
         if files.is_empty() {
-            self.job_state = JobState::Ready {
-                notice: Some("No video file found on clipboard. Copy a video in Explorer first.".into()),
-            };
-            cx.notify();
+            if !matches!(self.job_state, JobState::Running { .. }) {
+                self.job_state = JobState::Ready {
+                    notice: Some(
+                        "No video file found on clipboard. Copy a video in Explorer first.".into(),
+                    ),
+                };
+                self.sync_window_feedback();
+                cx.notify();
+            }
             return;
         }
         self.accept_input_paths(&files, cx);
     }
 
+    fn on_copy_output(&mut self, _: &CopyOutput, _window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_output_files(cx);
+    }
+
+    fn copy_output_files(&mut self, cx: &mut Context<Self>) {
+        let hwnd = self.main_hwnd;
+        match &mut self.job_state {
+            JobState::Done {
+                output_path,
+                copied,
+                ..
+            } => {
+                if write_clipboard_files(hwnd, std::slice::from_ref(output_path)) {
+                    *copied = true;
+                    cx.notify();
+                }
+            }
+            JobState::BatchDone {
+                output_paths,
+                copied,
+                ..
+            } if !output_paths.is_empty() && write_clipboard_files(hwnd, output_paths) => {
+                *copied = true;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.ffmpeg.is_none() || self.is_busy() || self.is_dialog_open {
+        if self.ffmpeg.is_none()
+            || matches!(self.setup_state, SetupState::Downloading { .. })
+            || self.is_dialog_open
+            || self.is_cancelling()
+        {
             return;
         }
         self.accept_input_paths(paths.paths(), cx);
     }
 
     fn accept_input_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        let Some(input) = paths
+        let valid: Vec<PathBuf> = paths
             .iter()
-            .find(|p| p.is_file() && is_supported_video_file(p))
+            .filter(|p| p.is_file() && is_supported_video_file(p))
             .cloned()
-        else {
-            self.job_state = JobState::Ready {
-                notice: Some("Please drop or paste a supported video file (MP4, MOV, MKV, WebM, AVI).".into()),
-            };
-            cx.notify();
-            return;
-        };
+            .collect();
 
-        self.start_compress_job(input, cx);
+        if valid.is_empty() {
+            if !matches!(self.job_state, JobState::Running { .. }) {
+                self.job_state = JobState::Ready {
+                    notice: Some(
+                        "Please drop or paste a supported video file (MP4, MOV, MKV, WebM, AVI)."
+                            .into(),
+                    ),
+                };
+                self.sync_window_feedback();
+                cx.notify();
+            }
+            return;
+        }
+
+        if matches!(self.job_state, JobState::Running { .. }) {
+            if let Some(batch) = self.active_batch.as_mut() {
+                batch.enqueue(valid);
+                self.sync_window_feedback();
+                cx.notify();
+            }
+            return;
+        }
+
+        self.start_batch(valid, cx);
     }
 
-    fn start_compress_job(&mut self, input: PathBuf, cx: &mut Context<Self>) {
+    fn start_batch(&mut self, inputs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let preset = self.settings.preset;
+        let Some((batch, first)) = ActiveBatch::new(inputs, preset) else {
+            return;
+        };
+        self.active_batch = Some(batch);
+        self.start_compress_job(first, preset, cx);
+    }
+
+    fn recompress_with_preset(&mut self, inputs: Vec<PathBuf>, preset: Preset, cx: &mut Context<Self>) {
+        if self.is_busy() || self.ffmpeg.is_none() {
+            return;
+        }
+        if self.settings.preset != preset {
+            self.settings.preset = preset;
+            save_settings(&self.settings);
+        }
+        self.start_batch(inputs, cx);
+    }
+
+    fn finish_job_and_advance(
+        &mut self,
+        input_path: PathBuf,
+        input_name: String,
+        preset: Preset,
+        outcome: Result<BatchJobResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_cancelling() {
+            self.active_batch = None;
+            self.job_state = JobState::Ready {
+                notice: Some("Compression cancelled.".into()),
+            };
+            self.sync_window_feedback();
+            cx.notify();
+            return;
+        }
+
+        let is_multi = self
+            .active_batch
+            .as_ref()
+            .is_some_and(|b| b.total() > 1);
+
+        if is_multi {
+            if let Some(batch) = self.active_batch.as_mut() {
+                batch.completed_count += 1;
+                match outcome {
+                    Ok(BatchJobResult::Done {
+                        output_path,
+                        original_size,
+                        output_size,
+                        elapsed_secs,
+                    }) => {
+                        batch.compressed_count += 1;
+                        batch.total_original_size += original_size;
+                        batch.total_output_size += output_size;
+                        batch.total_elapsed_secs += elapsed_secs;
+                        batch.output_paths.push(output_path);
+                    }
+                    Ok(BatchJobResult::Overshoot { original_size, .. }) => {
+                        batch.overshoot_count += 1;
+                        batch.total_original_size += original_size;
+                        batch.total_output_size += original_size;
+                    }
+                    Err(_) => {
+                        batch.failed_count += 1;
+                    }
+                }
+
+                if let Some(next_input) = batch.pending.pop_front() {
+                    let batch_preset = batch.preset;
+                    self.start_compress_job(next_input, batch_preset, cx);
+                    return;
+                }
+            }
+
+            if let Some(batch) = self.active_batch.take() {
+                self.job_state = JobState::BatchDone {
+                    input_paths: batch.all_inputs,
+                    output_paths: batch.output_paths,
+                    used_preset: batch.preset,
+                    total_original_size: batch.total_original_size,
+                    total_output_size: batch.total_output_size,
+                    total_elapsed_secs: batch.total_elapsed_secs,
+                    compressed_count: batch.compressed_count,
+                    overshoot_count: batch.overshoot_count,
+                    failed_count: batch.failed_count,
+                    copied: false,
+                };
+                self.sync_window_feedback();
+                self.notify_background_complete();
+                cx.notify();
+            }
+            return;
+        }
+
+        self.active_batch = None;
+        self.job_state = match outcome {
+            Ok(BatchJobResult::Done {
+                output_path,
+                original_size,
+                output_size,
+                elapsed_secs,
+            }) => JobState::Done {
+                input_path,
+                output_path,
+                used_preset: preset,
+                original_size,
+                output_size,
+                elapsed_secs,
+                copied: false,
+            },
+            Ok(BatchJobResult::Overshoot {
+                original_size,
+                output_size,
+            }) => JobState::Overshoot {
+                input_path,
+                input_name,
+                used_preset: preset,
+                original_size,
+                output_size,
+            },
+            Err(message) => JobState::Error {
+                input_path,
+                message,
+            },
+        };
+        self.sync_window_feedback();
+        self.notify_background_complete();
+        cx.notify();
+    }
+
+    fn start_compress_job(&mut self, input: PathBuf, preset: Preset, cx: &mut Context<Self>) {
         let Some(paths) = self.ffmpeg.clone() else {
             return;
         };
         let encoder = self.encoder.unwrap_or(VideoEncoder::CpuX264);
-        let preset = self.settings.preset;
         let input_name = file_name_display(&input);
         let control = CompressionControl::new();
-        let rx = start_compression(paths, input, preset, encoder, Arc::clone(&control));
+        let rx = start_compression(paths, input.clone(), preset, encoder, Arc::clone(&control));
 
         self.job_state = JobState::Running {
             input_name: input_name.clone(),
@@ -390,6 +787,7 @@ impl MainView {
             preset,
             control,
         };
+        self.sync_window_feedback();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -416,6 +814,7 @@ impl MainView {
                         if let JobState::Running { progress, .. } = &mut view.job_state {
                             *progress = Some(snap);
                         }
+                        view.sync_window_feedback();
                         cx.notify();
                     }
                     CompressEvent::Done {
@@ -425,37 +824,53 @@ impl MainView {
                         elapsed_secs,
                     } => {
                         done = true;
-                        view.job_state = JobState::Done {
-                            output_path,
-                            original_size,
-                            output_size,
-                            elapsed_secs,
-                        };
-                        cx.notify();
+                        view.finish_job_and_advance(
+                            input.clone(),
+                            input_name.clone(),
+                            preset,
+                            Ok(BatchJobResult::Done {
+                                output_path,
+                                original_size,
+                                output_size,
+                                elapsed_secs,
+                            }),
+                            cx,
+                        );
                     }
                     CompressEvent::Overshoot {
                         original_size,
                         output_size,
                     } => {
                         done = true;
-                        view.job_state = JobState::Overshoot {
-                            input_name: input_name.clone(),
-                            original_size,
-                            output_size,
-                        };
-                        cx.notify();
+                        view.finish_job_and_advance(
+                            input.clone(),
+                            input_name.clone(),
+                            preset,
+                            Ok(BatchJobResult::Overshoot {
+                                original_size,
+                                output_size,
+                            }),
+                            cx,
+                        );
                     }
                     CompressEvent::Cancelled => {
                         done = true;
+                        view.active_batch = None;
                         view.job_state = JobState::Ready {
                             notice: Some("Compression cancelled.".into()),
                         };
+                        view.sync_window_feedback();
                         cx.notify();
                     }
                     CompressEvent::Failed(message) => {
                         done = true;
-                        view.job_state = JobState::Error { message };
-                        cx.notify();
+                        view.finish_job_and_advance(
+                            input.clone(),
+                            input_name.clone(),
+                            preset,
+                            Err(message),
+                            cx,
+                        );
                     }
                 });
                 if done {
@@ -466,10 +881,13 @@ impl MainView {
             if !finished {
                 let _ = this.update(cx, |view, cx| {
                     if matches!(view.job_state, JobState::Running { .. }) {
-                        view.job_state = JobState::Error {
-                            message: "Compression worker stopped unexpectedly.".into(),
-                        };
-                        cx.notify();
+                        view.finish_job_and_advance(
+                            input.clone(),
+                            input_name.clone(),
+                            preset,
+                            Err("Compression worker stopped unexpectedly.".into()),
+                            cx,
+                        );
                     }
                 });
             }
@@ -485,7 +903,9 @@ impl MainView {
     }
 
     fn reset_to_ready(&mut self, cx: &mut Context<Self>) {
+        self.active_batch = None;
         self.job_state = JobState::Ready { notice: None };
+        self.sync_window_feedback();
         cx.notify();
     }
 
@@ -847,7 +1267,40 @@ impl MainView {
             }))
     }
 
+    fn render_copy_button(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        is_copied: bool,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let label: SharedString = if is_copied { "Copied!".into() } else { label.into() };
+        div()
+            .id(id)
+            .px_4()
+            .py_1p5()
+            .rounded(px(8.0))
+            .bg(if is_copied { t.success_bg } else { t.accent })
+            .border_1()
+            .border_color(if is_copied { t.success } else { t.accent })
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(if is_copied { t.success } else { t.accent_text })
+            .cursor_pointer()
+            .hover(move |s| {
+                if is_copied {
+                    s.border_color(t.success)
+                } else {
+                    s.bg(t.accent_hover).border_color(t.accent_hover)
+                }
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.copy_output_files(cx)))
+            .child(label)
+    }
+
     fn render_main_stage(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_preset = self.settings.preset;
         let stage = match &self.job_state {
             JobState::Ready { notice } => div()
                 .flex_1()
@@ -869,13 +1322,13 @@ impl MainView {
                         .text_base()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(t.text_primary)
-                        .child("Drop a video here"),
+                        .child("Drop video(s) here"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(t.text_muted)
-                        .child("Press Ctrl+V to paste a copied file, or browse"),
+                        .child("Press Ctrl+V to paste copied file(s), or browse"),
                 )
                 .child(
                     div()
@@ -919,6 +1372,11 @@ impl MainView {
             } => {
                 let cancelling = control.is_cancelled();
                 let frac = progress.map(|p| p.fraction).unwrap_or(0.0);
+                let batch_pill = self
+                    .active_batch
+                    .as_ref()
+                    .filter(|b| b.total() > 1)
+                    .map(|b| format!("{} / {}", b.current_index(), b.total()));
                 let meta = match (*original_size, *duration_secs) {
                     (Some(sz), Some(dur)) => format!(
                         "{} · {} · {}",
@@ -955,6 +1413,9 @@ impl MainView {
                     .flex_col()
                     .justify_center()
                     .gap_3p5()
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_color(t.accent).bg(t.accent_soft)
+                    })
                     .child(
                         div()
                             .flex()
@@ -962,10 +1423,29 @@ impl MainView {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .child(truncate_chars(input_name, 48)),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(truncate_chars(input_name, 42)),
+                                    )
+                                    .children(batch_pill.map(|label| {
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(999.0))
+                                            .bg(t.accent_soft)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.accent)
+                                            .child(label)
+                                    })),
                             )
                             .child(div().text_xs().text_color(t.text_muted).child(meta)),
                     )
@@ -1012,10 +1492,13 @@ impl MainView {
                     )
             }
             JobState::Done {
+                input_path,
                 output_path,
+                used_preset,
                 original_size,
                 output_size,
                 elapsed_secs,
+                copied,
             } => {
                 let saved_pct = if *original_size > 0 {
                     (1.0 - (*output_size as f64 / *original_size as f64)) * 100.0
@@ -1024,6 +1507,9 @@ impl MainView {
                 };
                 let out_name = file_name_display(output_path);
                 let reveal_path = output_path.clone();
+                let recompress_input = input_path.clone();
+                let preset_changed = selected_preset != *used_preset;
+                let is_copied = *copied;
 
                 div()
                     .flex_1()
@@ -1074,22 +1560,46 @@ impl MainView {
                             .items_center()
                             .gap_2()
                             .mt_1()
+                            .child(self.render_copy_button("btn-copy-file", "Copy File", is_copied, t, cx))
                             .child(
                                 div()
                                     .id("btn-show-folder")
-                                    .px_4()
+                                    .px_3()
                                     .py_1p5()
                                     .rounded(px(8.0))
-                                    .bg(t.accent)
+                                    .bg(t.card_elevated)
+                                    .border_1()
+                                    .border_color(t.border)
                                     .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(t.accent_text)
+                                    .text_color(t.text_primary)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(t.accent_hover))
+                                    .hover(|s| s.bg(t.card_hover).border_color(t.border_hover))
                                     .on_click(move |_, _, _| reveal_in_explorer(&reveal_path))
                                     .child("Show in Folder"),
                             )
-                            .child(
+                            .child(if preset_changed {
+                                div()
+                                    .id("btn-recompress")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(t.accent_soft)
+                                    .border_1()
+                                    .border_color(t.accent)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.card_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.recompress_with_preset(
+                                            vec![recompress_input.clone()],
+                                            selected_preset,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(format!("Re-run {}", selected_preset.label()))
+                            } else {
                                 div()
                                     .id("btn-another")
                                     .px_3()
@@ -1103,121 +1613,367 @@ impl MainView {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.card_hover).border_color(t.border_hover))
                                     .on_click(cx.listener(|this, _, _, cx| this.reset_to_ready(cx)))
-                                    .child("Compress Another"),
-                            ),
+                                    .child("Another")
+                            }),
+                    )
+            }
+            JobState::BatchDone {
+                input_paths,
+                output_paths,
+                used_preset,
+                total_original_size,
+                total_output_size,
+                total_elapsed_secs,
+                compressed_count,
+                overshoot_count,
+                failed_count,
+                copied,
+            } => {
+                let saved_pct = if *total_original_size > 0 {
+                    (1.0 - (*total_output_size as f64 / *total_original_size as f64)) * 100.0
+                } else {
+                    0.0
+                };
+                let has_outputs = !output_paths.is_empty();
+                let first_output = output_paths.first().cloned();
+                let recompress_inputs = input_paths.clone();
+                let preset_changed = selected_preset != *used_preset;
+                let is_copied = *copied;
+
+                let (badge_text, badge_fg, badge_bg, card_border) = if *compressed_count > 0 {
+                    let unit = if *compressed_count == 1 { "file" } else { "files" };
+                    (
+                        format!(
+                            "Saved {:.1}% · {} {unit} in {:.1}s",
+                            saved_pct, compressed_count, total_elapsed_secs
+                        ),
+                        t.success,
+                        t.success_bg,
+                        t.success,
+                    )
+                } else if *failed_count > 0 {
+                    (
+                        format!("Batch finished with {} failure(s)", failed_count),
+                        t.danger,
+                        t.danger_bg,
+                        t.danger,
+                    )
+                } else {
+                    (
+                        "All files already compact".into(),
+                        t.warning,
+                        t.warning_bg,
+                        t.warning,
+                    )
+                };
+
+                let mut summary_parts = vec![format!(
+                    "{}  ->  {}",
+                    format_bytes(*total_original_size),
+                    format_bytes(*total_output_size)
+                )];
+                if *overshoot_count > 0 {
+                    summary_parts.push(format!("{} kept", overshoot_count));
+                }
+                if *failed_count > 0 {
+                    summary_parts.push(format!("{} failed", failed_count));
+                }
+                let summary_line = summary_parts.join("   ·   ");
+
+                div()
+                    .flex_1()
+                    .rounded(px(12.0))
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(card_border)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_color(t.accent).bg(t.accent_soft)
+                    })
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(999.0))
+                            .bg(badge_bg)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(badge_fg)
+                            .child(badge_text),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(format!("{} videos processed", input_paths.len())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .child(summary_line),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .mt_1()
+                            .children(has_outputs.then(|| {
+                                let label = if output_paths.len() == 1 {
+                                    "Copy File".to_string()
+                                } else {
+                                    format!("Copy {} Files", output_paths.len())
+                                };
+                                self.render_copy_button("btn-copy-batch", label, is_copied, t, cx)
+                            }))
+                            .children(first_output.map(|reveal_path| {
+                                div()
+                                    .id("btn-batch-folder")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(t.card_elevated)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_xs()
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.card_hover).border_color(t.border_hover))
+                                    .on_click(move |_, _, _| reveal_in_explorer(&reveal_path))
+                                    .child("Show Folder")
+                            }))
+                            .child(if preset_changed {
+                                div()
+                                    .id("btn-batch-recompress")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(t.accent_soft)
+                                    .border_1()
+                                    .border_color(t.accent)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.card_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.recompress_with_preset(
+                                            recompress_inputs.clone(),
+                                            selected_preset,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(format!("Re-run {}", selected_preset.label()))
+                            } else {
+                                div()
+                                    .id("btn-batch-another")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(t.card_elevated)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_xs()
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.card_hover).border_color(t.border_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| this.reset_to_ready(cx)))
+                                    .child("Another")
+                            }),
                     )
             }
             JobState::Overshoot {
+                input_path,
                 input_name,
+                used_preset,
                 original_size,
                 output_size,
-            } => div()
-                .flex_1()
-                .rounded(px(12.0))
-                .bg(t.card_bg)
-                .border_1()
-                .border_color(t.warning)
-                .p_5()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    style.border_color(t.accent).bg(t.accent_soft)
-                })
-                .child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .rounded(px(999.0))
-                        .bg(t.warning_bg)
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(t.warning)
-                        .child("Already Compact — Original Kept"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
-                        .child(truncate_chars(input_name, 46)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(t.text_secondary)
-                        .child(format!(
-                            "Compressed output ({}) was not smaller than original ({}), so the temporary file was discarded.",
-                            format_bytes(*output_size),
-                            format_bytes(*original_size)
-                        )),
-                )
-                .child(
-                    div()
-                        .id("btn-overshoot-back")
-                        .px_4()
-                        .py_1p5()
-                        .rounded(px(8.0))
-                        .bg(t.card_elevated)
-                        .border_1()
-                        .border_color(t.border)
-                        .text_xs()
-                        .text_color(t.text_primary)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.card_hover).border_color(t.border_hover))
-                        .on_click(cx.listener(|this, _, _, cx| this.reset_to_ready(cx)))
-                        .child("Try Another Video"),
-                ),
-            JobState::Error { message } => div()
-                .flex_1()
-                .rounded(px(12.0))
-                .bg(t.card_bg)
-                .border_1()
-                .border_color(t.danger)
-                .p_5()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    style.border_color(t.accent).bg(t.accent_soft)
-                })
-                .child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .rounded(px(999.0))
-                        .bg(t.danger_bg)
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(t.danger)
-                        .child("Compression Failed"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(t.text_secondary)
-                        .child(truncate_chars(message, 180)),
-                )
-                .child(
-                    div()
-                        .id("btn-error-back")
-                        .px_4()
-                        .py_1p5()
-                        .rounded(px(8.0))
-                        .bg(t.card_elevated)
-                        .border_1()
-                        .border_color(t.border)
-                        .text_xs()
-                        .text_color(t.text_primary)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.card_hover).border_color(t.border_hover))
-                        .on_click(cx.listener(|this, _, _, cx| this.reset_to_ready(cx)))
-                        .child("Back"),
-                ),
+            } => {
+                let recompress_input = input_path.clone();
+                let alt_preset = if selected_preset != *used_preset {
+                    Some(selected_preset)
+                } else if *used_preset == Preset::Balanced {
+                    Some(Preset::Under10MB)
+                } else {
+                    None
+                };
+
+                div()
+                    .flex_1()
+                    .rounded(px(12.0))
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(t.warning)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_color(t.accent).bg(t.accent_soft)
+                    })
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(999.0))
+                            .bg(t.warning_bg)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.warning)
+                            .child("Already Compact — Original Kept"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .child(truncate_chars(input_name, 46)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .child(format!(
+                                "Compressed output ({}) was not smaller than original ({}), so the temporary file was discarded.",
+                                format_bytes(*output_size),
+                                format_bytes(*original_size)
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .children(alt_preset.map(|target| {
+                                div()
+                                    .id("btn-overshoot-retry")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(t.accent)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent_text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.accent_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.recompress_with_preset(
+                                            vec![recompress_input.clone()],
+                                            target,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(format!("Try {}", target.label()))
+                            }))
+                            .child(
+                                div()
+                                    .id("btn-overshoot-back")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(t.card_elevated)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_xs()
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.card_hover).border_color(t.border_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| this.reset_to_ready(cx)))
+                                    .child("Try Another Video"),
+                            ),
+                    )
+            }
+            JobState::Error {
+                input_path,
+                message,
+            } => {
+                let retry_input = input_path.clone();
+
+                div()
+                    .flex_1()
+                    .rounded(px(12.0))
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(t.danger)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_color(t.accent).bg(t.accent_soft)
+                    })
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(999.0))
+                            .bg(t.danger_bg)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.danger)
+                            .child("Compression Failed"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .child(truncate_chars(message, 180)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("btn-error-retry")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(t.accent)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent_text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.accent_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.recompress_with_preset(
+                                            vec![retry_input.clone()],
+                                            selected_preset,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Retry"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-error-back")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(t.card_elevated)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_xs()
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.card_hover).border_color(t.border_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| this.reset_to_ready(cx)))
+                                    .child("Back"),
+                            ),
+                    )
+            }
         };
 
         div()
@@ -1248,6 +2004,7 @@ impl Render for MainView {
                 window.focus(&this.focus_handle, cx);
             }))
             .on_action(cx.listener(Self::on_paste_files))
+            .on_action(cx.listener(Self::on_copy_output))
             .on_drop(cx.listener(Self::on_drop_paths))
             .size_full()
             .flex()
@@ -1272,5 +2029,32 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_batch_tracks_queue_and_enqueue() {
+        assert!(ActiveBatch::new(Vec::new(), Preset::Balanced).is_none());
+
+        let (mut batch, first) = ActiveBatch::new(
+            vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")],
+            Preset::Under10MB,
+        )
+        .unwrap();
+        assert_eq!(first, PathBuf::from("a.mp4"));
+        assert_eq!(batch.total(), 2);
+        assert_eq!(batch.current_index(), 1);
+
+        batch.enqueue(vec![PathBuf::from("c.mp4")]);
+        assert_eq!(batch.total(), 3);
+        assert_eq!(batch.pending.pop_front(), Some(PathBuf::from("b.mp4")));
+        batch.completed_count += 1;
+        assert_eq!(batch.current_index(), 2);
+        assert_eq!(batch.pending.pop_front(), Some(PathBuf::from("c.mp4")));
+        assert!(batch.pending.is_empty());
     }
 }

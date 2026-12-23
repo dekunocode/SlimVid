@@ -5,6 +5,8 @@ mod settings;
 mod ui;
 mod win32;
 
+use std::path::PathBuf;
+
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 
@@ -16,6 +18,7 @@ use crate::ui::main_view::{MainView, register_key_bindings};
 
 fn main() {
     let initial_settings = load_settings();
+    let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
     application().run(move |cx: &mut App| {
         register_key_bindings(cx);
@@ -39,7 +42,8 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let view = cx.new(|cx| MainView::new(window, cx, initial_settings));
+                let view =
+                    cx.new(|cx| MainView::new(window, cx, initial_settings, initial_paths));
                 let view_for_close = view.clone();
                 window.on_window_should_close(cx, move |_window, cx| {
                     view_for_close.update(cx, |v, _| {
