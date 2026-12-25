@@ -20,6 +20,8 @@ pub struct AppSettings {
     pub cached_encoder: Option<VideoEncoder>,
     pub cached_ffmpeg_path: Option<String>,
     pub custom_ffmpeg_dir: Option<String>,
+    pub auto_check_updates: bool,
+    pub last_update_check_epoch: u64,
 }
 
 impl Default for AppSettings {
@@ -30,6 +32,8 @@ impl Default for AppSettings {
             cached_encoder: None,
             cached_ffmpeg_path: None,
             custom_ffmpeg_dir: None,
+            auto_check_updates: true,
+            last_update_check_epoch: 0,
         }
     }
 }
@@ -88,9 +92,20 @@ mod tests {
             cached_encoder: Some(VideoEncoder::Nvenc),
             cached_ffmpeg_path: Some(r"C:\ffmpeg\bin\ffmpeg.exe".into()),
             custom_ffmpeg_dir: Some(r"C:\ffmpeg\bin".into()),
+            auto_check_updates: false,
+            last_update_check_epoch: 1_750_000_000,
         };
         save_settings_to(&path, &s).unwrap();
         assert_eq!(load_settings_from(&path), s);
+
+        // Backward compatibility: legacy settings without updater fields load defaults.
+        let legacy_json = r#"{"theme":"light","preset":"under_10mb"}"#;
+        fs::write(&path, legacy_json).unwrap();
+        let legacy = load_settings_from(&path);
+        assert_eq!(legacy.theme, ThemeMode::Light);
+        assert_eq!(legacy.preset, Preset::Under10MB);
+        assert!(legacy.auto_check_updates);
+        assert_eq!(legacy.last_update_check_epoch, 0);
 
         fs::write(&path, "{broken json").unwrap();
         assert_eq!(load_settings_from(&path), AppSettings::default());

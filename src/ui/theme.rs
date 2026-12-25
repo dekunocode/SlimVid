@@ -49,6 +49,7 @@ pub struct Theme {
     pub danger: Hsla,
     pub danger_bg: Hsla,
     pub track_bg: Hsla,
+    pub overlay_bg: Hsla,
 }
 
 impl Theme {
@@ -75,6 +76,7 @@ impl Theme {
             danger: rgb(0xf87171).into(),
             danger_bg: rgba(0xf8717124).into(),
             track_bg: rgb(0x262c38).into(),
+            overlay_bg: rgba(0x05070bcc).into(),
         }
     }
 
@@ -101,6 +103,7 @@ impl Theme {
             danger: rgb(0xb91c1c).into(),
             danger_bg: rgba(0xdc262618).into(),
             track_bg: rgb(0xdbe3ee).into(),
+            overlay_bg: rgba(0x0f172a70).into(),
         }
     }
 }

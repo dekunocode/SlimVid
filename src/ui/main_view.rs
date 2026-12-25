@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    App, Context, ExternalPaths, FocusHandle, Focusable, KeyBinding, SharedString, Window, actions,
-    div, prelude::*, px, relative,
+    App, Context, ExternalPaths, FocusHandle, Focusable, KeyBinding, MouseButton, SharedString,
+    Window, actions, div, prelude::*, px, relative,
 };
 
 use crate::core::compress::{
@@ -21,18 +21,32 @@ use crate::core::gpu::{VideoEncoder, detect_best_encoder_async};
 use crate::core::{format_bytes, format_duration};
 use crate::settings::{AppSettings, save_settings};
 use crate::ui::theme::{Theme, ThemeMode};
+use crate::updater::{self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress};
 use crate::win32::{
     HwndHandle, TaskbarProgress, TaskbarState, extract_hwnd, flash_window_if_background,
     read_clipboard_files, reveal_in_explorer, set_window_title, write_clipboard_files,
 };
 
-actions!(slimvid, [PasteFiles, CopyOutput]);
+actions!(slimvid, [PasteFiles, CopyOutput, CloseUpdateModal]);
 
 pub fn register_key_bindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-v", PasteFiles, Some("SlimVidMain")),
         KeyBinding::new("ctrl-c", CopyOutput, Some("SlimVidMain")),
+        KeyBinding::new("escape", CloseUpdateModal, Some("SlimVidMain")),
     ]);
+}
+
+#[derive(Debug, Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateInfo),
+    Downloading { downloaded: u64, total: Option<u64> },
+    Verifying,
+    Installing,
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +187,11 @@ pub struct MainView {
     active_batch: Option<ActiveBatch>,
     pending_startup_paths: Vec<PathBuf>,
     is_dialog_open: bool,
+    // Self-updater
+    update_available: Option<UpdateInfo>,
+    update_modal_open: bool,
+    update_busy: bool,
+    update_state: UpdateUiState,
 }
 
 impl Focusable for MainView {
@@ -216,6 +235,10 @@ impl MainView {
             active_batch: None,
             pending_startup_paths: Vec::new(),
             is_dialog_open: false,
+            update_available: None,
+            update_modal_open: false,
+            update_busy: false,
+            update_state: UpdateUiState::Idle,
         };
 
         if view.ffmpeg.is_none() || view.encoder.is_none() {
@@ -225,6 +248,14 @@ impl MainView {
             }
         } else if !initial_paths.is_empty() {
             view.accept_input_paths(&initial_paths, cx);
+        }
+
+        if updater::should_auto_check(
+            view.settings.auto_check_updates,
+            view.settings.last_update_check_epoch,
+            updater::current_epoch_secs(),
+        ) {
+            view.start_update_check(false, cx);
         }
 
         view
@@ -252,6 +283,272 @@ impl MainView {
     fn is_busy(&self) -> bool {
         matches!(self.job_state, JobState::Running { .. })
             || matches!(self.setup_state, SetupState::Downloading { .. })
+    }
+
+    fn is_update_in_progress(&self) -> bool {
+        matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying
+                | UpdateUiState::Installing
+        )
+    }
+
+    fn is_modal_blocking(&self) -> bool {
+        self.is_dialog_open || self.update_modal_open
+    }
+
+    fn open_update_modal(
+        &mut self,
+        trigger_check: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_dialog_open {
+            return;
+        }
+        self.update_modal_open = true;
+        if self.update_busy {
+            if matches!(self.update_state, UpdateUiState::Idle) {
+                self.update_state = UpdateUiState::Checking;
+            }
+        } else if trigger_check {
+            self.start_update_check(true, cx);
+        } else if let Some(info) = self.update_available.clone() {
+            self.update_state = UpdateUiState::Available(info);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn close_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_update_in_progress() {
+            return;
+        }
+        self.update_modal_open = false;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn on_close_update_modal(
+        &mut self,
+        _: &CloseUpdateModal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_modal_open {
+            self.close_update_modal(window, cx);
+        }
+    }
+
+    fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        self.settings.auto_check_updates = !self.settings.auto_check_updates;
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn open_update_fallback_page(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = updater::open_fallback_url() {
+            self.update_state = UpdateUiState::Error(err);
+            cx.notify();
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        if manual {
+            self.update_state = UpdateUiState::Checking;
+            cx.notify();
+        }
+
+        let (tx, rx) = async_channel::bounded::<Result<CheckOutcome, String>>(1);
+        let spawn_res = std::thread::Builder::new()
+            .name("slimvid-updater-check".into())
+            .spawn(move || {
+                let res = updater::check_latest_release();
+                let _ = tx.send_blocking(res);
+            });
+        if let Err(err) = spawn_res {
+            self.update_busy = false;
+            if manual {
+                self.update_state =
+                    UpdateUiState::Error(format!("更新確認スレッドの起動に失敗しました: {err}"));
+                cx.notify();
+            }
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("更新確認が中断されました".into()));
+            let _ = this.update(cx, |view, cx| {
+                view.update_busy = false;
+                match result {
+                    Ok(CheckOutcome::UpdateAvailable(info)) => {
+                        view.settings.last_update_check_epoch = updater::current_epoch_secs();
+                        save_settings(&view.settings);
+                        view.update_available = Some(info.clone());
+                        if manual || view.update_modal_open {
+                            view.update_state = UpdateUiState::Available(info);
+                        }
+                        cx.notify();
+                    }
+                    Ok(CheckOutcome::UpToDate) => {
+                        view.settings.last_update_check_epoch = updater::current_epoch_secs();
+                        save_settings(&view.settings);
+                        view.update_available = None;
+                        if manual || view.update_modal_open {
+                            view.update_state = UpdateUiState::UpToDate;
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if manual || view.update_modal_open {
+                            view.update_state = UpdateUiState::Error(err);
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_self_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        if self.is_busy() {
+            self.update_state = UpdateUiState::Error(
+                "圧縮または FFmpeg ダウンロードの実行中は更新できません。完了またはキャンセルしてから再試行してください。"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        if !info.can_self_update() {
+            self.update_state = UpdateUiState::Error(
+                "このリリースには自動更新用アセットまたは SHA256SUMS.txt が含まれていません。公式ページから手動でダウンロードしてください。"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+
+        self.update_busy = true;
+        self.update_state = UpdateUiState::Downloading {
+            downloaded: 0,
+            total: info.asset_size,
+        };
+        cx.notify();
+
+        let (tx, rx) = async_channel::unbounded::<UpdateProgress>();
+        let spawn_res = std::thread::Builder::new()
+            .name("slimvid-updater-dl".into())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                match updater::download_and_verify_update(&info, |p| {
+                    let _ = tx_prog.send_blocking(p);
+                }) {
+                    Ok(verified) => {
+                        let _ = tx.send_blocking(UpdateProgress::Ready(verified));
+                    }
+                    Err(err) => {
+                        let _ = tx.send_blocking(UpdateProgress::Failed(err));
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.update_busy = false;
+            self.update_state =
+                UpdateUiState::Error(format!("更新スレッドの起動に失敗しました: {err}"));
+            cx.notify();
+            return;
+        }
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut finished = false;
+            while let Ok(progress) = rx.recv().await {
+                match progress {
+                    UpdateProgress::Downloading { downloaded, total } => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.update_state = UpdateUiState::Downloading { downloaded, total };
+                            cx.notify();
+                        });
+                    }
+                    UpdateProgress::Verifying => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.update_state = UpdateUiState::Verifying;
+                            cx.notify();
+                        });
+                    }
+                    UpdateProgress::Failed(err) => {
+                        finished = true;
+                        let _ = this.update(cx, |view, cx| {
+                            view.update_busy = false;
+                            view.update_state = UpdateUiState::Error(err);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    UpdateProgress::Ready(verified) => {
+                        finished = true;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.is_busy() {
+                                let _ = std::fs::remove_file(&verified.part_path);
+                                view.update_busy = false;
+                                view.update_state = UpdateUiState::Error(
+                                    "圧縮またはダウンロードが実行中のため、再起動を中止しました。完了後に再試行してください。"
+                                        .into(),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            view.update_state = UpdateUiState::Installing;
+                            view.shutdown();
+                            if let Err(err) = updater::swap_executable(
+                                &verified.exe_path,
+                                &verified.part_path,
+                                &verified.old_path,
+                            ) {
+                                view.update_busy = false;
+                                view.update_state = UpdateUiState::Error(err);
+                                cx.notify();
+                                return;
+                            }
+                            if let Err(err) = updater::launch_updated_executable(&verified.exe_path)
+                            {
+                                view.update_busy = false;
+                                view.update_state = UpdateUiState::Error(err);
+                                cx.notify();
+                                return;
+                            }
+                            cx.quit();
+                        });
+                        break;
+                    }
+                }
+            }
+            if !finished {
+                let _ = this.update(cx, |view, cx| {
+                    view.update_busy = false;
+                    view.update_state = UpdateUiState::Error(
+                        "更新処理が予期せず中断されました。公式ページから手動でダウンロードしてください。"
+                            .into(),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn is_cancelling(&self) -> bool {
@@ -345,7 +642,7 @@ impl MainView {
     }
 
     fn select_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
-        if matches!(self.job_state, JobState::Running { .. }) {
+        if matches!(self.job_state, JobState::Running { .. }) || self.is_modal_blocking() {
             return;
         }
         self.settings.preset = preset;
@@ -384,7 +681,10 @@ impl MainView {
     }
 
     fn start_download_ffmpeg(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.setup_state, SetupState::Downloading { .. }) || self.is_dialog_open {
+        if matches!(self.setup_state, SetupState::Downloading { .. })
+            || self.is_modal_blocking()
+            || self.is_update_in_progress()
+        {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -468,7 +768,10 @@ impl MainView {
     }
 
     fn browse_ffmpeg_folder(&mut self, cx: &mut Context<Self>) {
-        if self.is_dialog_open || matches!(self.setup_state, SetupState::Downloading { .. }) {
+        if self.is_modal_blocking()
+            || self.is_update_in_progress()
+            || matches!(self.setup_state, SetupState::Downloading { .. })
+        {
             return;
         }
         self.is_dialog_open = true;
@@ -508,7 +811,11 @@ impl MainView {
     }
 
     fn browse_video_file(&mut self, cx: &mut Context<Self>) {
-        if self.is_dialog_open || self.is_busy() || self.ffmpeg.is_none() {
+        if self.is_modal_blocking()
+            || self.is_update_in_progress()
+            || self.is_busy()
+            || self.ffmpeg.is_none()
+        {
             return;
         }
         self.is_dialog_open = true;
@@ -544,7 +851,8 @@ impl MainView {
     fn on_paste_files(&mut self, _: &PasteFiles, _window: &mut Window, cx: &mut Context<Self>) {
         if self.ffmpeg.is_none()
             || matches!(self.setup_state, SetupState::Downloading { .. })
-            || self.is_dialog_open
+            || self.is_modal_blocking()
+            || self.is_update_in_progress()
             || self.is_cancelling()
         {
             return;
@@ -566,6 +874,9 @@ impl MainView {
     }
 
     fn on_copy_output(&mut self, _: &CopyOutput, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
         self.copy_output_files(cx);
     }
 
@@ -597,7 +908,8 @@ impl MainView {
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _window: &mut Window, cx: &mut Context<Self>) {
         if self.ffmpeg.is_none()
             || matches!(self.setup_state, SetupState::Downloading { .. })
-            || self.is_dialog_open
+            || self.is_modal_blocking()
+            || self.is_update_in_progress()
             || self.is_cancelling()
         {
             return;
@@ -648,7 +960,11 @@ impl MainView {
     }
 
     fn recompress_with_preset(&mut self, inputs: Vec<PathBuf>, preset: Preset, cx: &mut Context<Self>) {
-        if self.is_busy() || self.ffmpeg.is_none() {
+        if self.is_busy()
+            || self.is_modal_blocking()
+            || self.is_update_in_progress()
+            || self.ffmpeg.is_none()
+        {
             return;
         }
         if self.settings.preset != preset {
@@ -953,6 +1269,9 @@ impl MainView {
             ThemeMode::Dark => "Light",
             ThemeMode::Light => "Dark",
         };
+        let update_checking =
+            self.update_busy && matches!(self.update_state, UpdateUiState::Checking);
+        let has_update = self.update_available.is_some();
 
         div()
             .h(px(46.0))
@@ -960,6 +1279,7 @@ impl MainView {
             .flex()
             .items_center()
             .justify_between()
+            .gap_2()
             .bg(t.bar_bg)
             .border_b_1()
             .border_color(t.border)
@@ -971,16 +1291,40 @@ impl MainView {
                     .child(
                         div()
                             .size(px(10.0))
+                            .flex_shrink_0()
                             .rounded(px(999.0))
                             .bg(t.accent),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_sm()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(t.text_primary)
                             .child("SlimVid"),
-                    ),
+                    )
+                    .when_some(self.update_available.clone(), |el, info| {
+                        el.child(
+                            div()
+                                .id("btn-update-badge")
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(999.0))
+                                .bg(t.accent_soft)
+                                .border_1()
+                                .border_color(t.accent)
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.accent)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.accent).text_color(t.accent_text))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_update_modal(false, window, cx);
+                                }))
+                                .child(format!("v{} あり", info.version)),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -989,6 +1333,34 @@ impl MainView {
                     .items_center()
                     .gap_2()
                     .children(encoder_badge)
+                    .child(
+                        div()
+                            .id("btn-check-updates")
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(if has_update { t.accent } else { t.border })
+                            .text_xs()
+                            .text_color(if has_update {
+                                t.accent
+                            } else {
+                                t.text_secondary
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.card_hover).border_color(t.border_hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let should_check = this.update_available.is_none();
+                                this.open_update_modal(should_check, window, cx);
+                            }))
+                            .child(if update_checking {
+                                "確認中…"
+                            } else {
+                                "更新確認"
+                            }),
+                    )
                     .child(
                         div()
                             .id("theme-toggle")
@@ -1007,6 +1379,624 @@ impl MainView {
                             .child(theme_label),
                     ),
             )
+    }
+
+    fn render_update_modal(&self, t: Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.update_modal_open {
+            return None;
+        }
+        let auto_on = self.settings.auto_check_updates;
+        let in_progress = self.is_update_in_progress();
+        let app_busy = self.is_busy();
+        let state = self.update_state.clone();
+
+        let body_section = match state {
+            UpdateUiState::Available(info) => {
+                let can_self_update = info.can_self_update();
+                let install_enabled = can_self_update && !app_busy;
+                let notes_preview = summarize_release_notes(&info.release_notes);
+                let size_text = info
+                    .asset_size
+                    .map(|s| format!("（{}）", format_bytes(s)))
+                    .unwrap_or_default();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(t.accent_soft)
+                            .border_1()
+                            .border_color(t.accent)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(format!("新しいバージョン v{} が利用可能です", info.version)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_secondary)
+                                    .child(format!(
+                                        "現在: v{CURRENT_VERSION}  →  最新: v{}{size_text}",
+                                        info.version
+                                    )),
+                            ),
+                    )
+                    .when_some(notes_preview, |el, notes| {
+                        el.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(t.bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .text_color(t.text_secondary)
+                                .child(notes),
+                        )
+                    })
+                    .when(app_busy, |el| {
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(5.0))
+                                .bg(t.warning_bg)
+                                .text_size(px(11.0))
+                                .text_color(t.warning)
+                                .child("圧縮または FFmpeg ダウンロードの実行中は更新できません。完了またはキャンセルしてから再試行してください。"),
+                        )
+                    })
+                    .when(!app_busy && !can_self_update, |el| {
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(5.0))
+                                .bg(t.warning_bg)
+                                .text_size(px(11.0))
+                                .text_color(t.warning)
+                                .child("このリリースには自動更新用ファイルまたは SHA256SUMS.txt が不足しています。公式ページから取得してください。"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-update-later")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.card_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_update_modal(window, cx);
+                                    }))
+                                    .child("後で"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-update-open-site")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.card_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(t.card_hover).border_color(t.accent))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_update_fallback_page(cx);
+                                    }))
+                                    .child("公式ページを開く"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-update-install")
+                                    .flex_shrink_0()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if install_enabled {
+                                        t.accent
+                                    } else {
+                                        t.card_elevated
+                                    })
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if install_enabled {
+                                        t.accent_text
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .when(install_enabled, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(t.accent_hover))
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if install_enabled {
+                                            this.start_self_update(window, cx);
+                                        }
+                                    }))
+                                    .child("今すぐ更新して再起動"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateUiState::Checking => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(7.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(px(12.0))
+                        .text_color(t.text_secondary)
+                        .child("GitHub Releases の最新バージョンを確認しています…"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("btn-update-checking-site")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.card_bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(12.0))
+                                .text_color(t.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_update_fallback_page(cx);
+                                }))
+                                .child("公式ページを開く"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-update-checking-close")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.card_bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(12.0))
+                                .text_color(t.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_update_modal(window, cx);
+                                }))
+                                .child("閉じる"),
+                        ),
+                )
+                .into_any_element(),
+            UpdateUiState::Downloading { downloaded, total } => {
+                let ratio = total
+                    .filter(|&tot| tot > 0)
+                    .map(|tot| (downloaded as f32 / tot as f32).clamp(0.0, 1.0));
+                let status_line = match total {
+                    Some(tot) if tot > 0 => format!(
+                        "ダウンロード中… {} / {} ({:.0}%)",
+                        format_bytes(downloaded),
+                        format_bytes(tot),
+                        ratio.unwrap_or(0.0) * 100.0
+                    ),
+                    _ => format!("ダウンロード中… {}", format_bytes(downloaded)),
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_primary)
+                                    .child(status_line),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded(px(999.0))
+                                    .bg(t.track_bg)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(ratio.unwrap_or(0.25)))
+                                            .rounded(px(999.0))
+                                            .bg(t.accent),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_muted)
+                                    .child("完了後に SHA-256 検証を行ってから自動で再起動します。"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateUiState::Verifying => div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(t.card_bg)
+                .border_1()
+                .border_color(t.accent)
+                .text_size(px(12.0))
+                .text_color(t.text_primary)
+                .child("SHA-256 チェックサムを検証しています…")
+                .into_any_element(),
+            UpdateUiState::Installing => div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(t.accent_soft)
+                .border_1()
+                .border_color(t.accent)
+                .text_size(px(12.0))
+                .text_color(t.text_primary)
+                .child("実行ファイルを更新して再起動しています…")
+                .into_any_element(),
+            UpdateUiState::Error(msg) => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(7.0))
+                        .bg(t.danger_bg)
+                        .border_1()
+                        .border_color(t.danger)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.danger)
+                                .child("更新を完了できませんでした"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(16.0))
+                                .text_color(t.text_primary)
+                                .child(msg),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("btn-update-err-later")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.card_bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(12.0))
+                                .text_color(t.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_update_modal(window, cx);
+                                }))
+                                .child("後で"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-update-err-retry")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.card_bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(12.0))
+                                .text_color(t.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.card_hover).border_color(t.accent))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_update_check(true, cx);
+                                }))
+                                .child("再確認"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-update-err-site")
+                                .flex_shrink_0()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.accent)
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.accent_text)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.accent_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_update_fallback_page(cx);
+                                }))
+                                .child("公式ページを開く"),
+                        ),
+                )
+                .into_any_element(),
+            UpdateUiState::UpToDate | UpdateUiState::Idle => {
+                let is_up_to_date = matches!(self.update_state, UpdateUiState::UpToDate);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(if is_up_to_date { t.success_bg } else { t.card_bg })
+                            .border_1()
+                            .border_color(if is_up_to_date { t.success } else { t.border })
+                            .text_size(px(12.0))
+                            .text_color(if is_up_to_date {
+                                t.success
+                            } else {
+                                t.text_secondary
+                            })
+                            .child(if is_up_to_date {
+                                format!("最新バージョン (v{CURRENT_VERSION}) を使用しています。")
+                            } else {
+                                "最新バージョンの有無を確認できます。".to_string()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-update-idle-site")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.card_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(t.card_hover).text_color(t.text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_update_fallback_page(cx);
+                                    }))
+                                    .child("公式ページを開く"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-update-recheck")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.card_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(t.card_hover).border_color(t.accent))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_update_check(true, cx);
+                                    }))
+                                    .child("更新を確認"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-update-idle-close")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.accent)
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent_text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(t.accent_hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_update_modal(window, cx);
+                                    }))
+                                    .child("閉じる"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        Some(
+            div()
+                .id("update-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(t.overlay_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(14.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_update_modal(window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .id("update-modal-card")
+                        .w(px(420.0))
+                        .max_w_full()
+                        .p(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .bg(t.bar_bg)
+                        .border_1()
+                        .border_color(t.border_hover)
+                        .rounded(px(10.0))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(t.text_primary)
+                                                .child("ソフトウェア更新"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(t.card_bg)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_muted)
+                                                .child(format!("v{CURRENT_VERSION}")),
+                                        ),
+                                )
+                                .when(!in_progress, |el| {
+                                    el.child(
+                                        div()
+                                            .id("btn-update-modal-close")
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_muted)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(t.card_bg).text_color(t.text_primary)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_update_modal(window, cx);
+                                            }))
+                                            .child("Esc"),
+                                    )
+                                }),
+                        )
+                        .child(body_section)
+                        .child(
+                            div()
+                                .pt(px(10.0))
+                                .border_t_1()
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_secondary)
+                                        .child("起動時の自動チェック（24時間ごと）"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-toggle-auto-update")
+                                        .flex_shrink_0()
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(999.0))
+                                        .border_1()
+                                        .border_color(if auto_on { t.accent } else { t.border })
+                                        .bg(if auto_on { t.accent_soft } else { t.card_bg })
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(if auto_on { t.accent } else { t.text_muted })
+                                        .cursor_pointer()
+                                        .hover(move |s| s.border_color(t.accent))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_auto_check_updates(cx);
+                                        }))
+                                        .child(if auto_on { "ON" } else { "OFF" }),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn render_setup_view(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2000,12 +2990,14 @@ impl Render for MainView {
             .id("slimvid-root")
             .key_context("SlimVidMain")
             .track_focus(&self.focus_handle)
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 window.focus(&this.focus_handle, cx);
             }))
             .on_action(cx.listener(Self::on_paste_files))
             .on_action(cx.listener(Self::on_copy_output))
+            .on_action(cx.listener(Self::on_close_update_modal))
             .on_drop(cx.listener(Self::on_drop_paths))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -2013,6 +3005,27 @@ impl Render for MainView {
             .text_color(t.text_primary)
             .child(self.render_top_bar(t, cx))
             .child(body)
+            .children(self.render_update_modal(t, cx))
+    }
+}
+
+fn summarize_release_notes(notes: &str) -> Option<String> {
+    let lines: Vec<&str> = notes
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    let mut chars = joined.chars();
+    let prefix: String = chars.by_ref().take(220).collect();
+    if chars.next().is_some() {
+        Some(format!("{prefix}…"))
+    } else {
+        Some(prefix)
     }
 }
 

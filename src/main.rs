@@ -3,6 +3,7 @@
 mod core;
 mod settings;
 mod ui;
+mod updater;
 mod win32;
 
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ use crate::settings::{
 use crate::ui::main_view::{MainView, register_key_bindings};
 
 fn main() {
+    updater::cleanup_old_binary();
     let initial_settings = load_settings();
     let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
