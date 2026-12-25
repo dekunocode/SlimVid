@@ -230,16 +230,16 @@ pub fn parse_release_response(
     checksum_asset_name: &str,
 ) -> Result<CheckOutcome, String> {
     let release: GitHubRelease =
-        serde_json::from_str(json_body).map_err(|e| format!("リリース情報の解析に失敗しました: {e}"))?;
+        serde_json::from_str(json_body).map_err(|e| format!("Failed to parse release info: {e}"))?;
 
     if release.draft || release.prerelease {
         return Ok(CheckOutcome::UpToDate);
     }
 
     let current = SemVer::parse(current_version)
-        .ok_or_else(|| format!("現在のバージョン文字列が不正です: {current_version}"))?;
+        .ok_or_else(|| format!("Invalid current version string: {current_version}"))?;
     let latest = SemVer::parse(&release.tag_name)
-        .ok_or_else(|| format!("リリースタグのバージョン形式が不正です: {}", release.tag_name))?;
+        .ok_or_else(|| format!("Invalid release tag version format: {}", release.tag_name))?;
 
     if latest.is_prerelease() || latest <= current {
         return Ok(CheckOutcome::UpToDate);
@@ -304,7 +304,7 @@ pub fn parse_sha256sums(content: &str, target_asset: &str) -> Result<String, Str
             if let Some(prev) = &found {
                 if prev != &lower {
                     return Err(format!(
-                        "SHA256SUMS.txt に {target_asset} の競合するハッシュが含まれています"
+                        "SHA256SUMS.txt contains conflicting hashes for {target_asset}"
                     ));
                 }
             } else {
@@ -314,7 +314,7 @@ pub fn parse_sha256sums(content: &str, target_asset: &str) -> Result<String, Str
     }
 
     found.ok_or_else(|| {
-        format!("SHA256SUMS.txt に {target_asset} の有効な SHA-256 エントリが見つかりません")
+        format!("No valid SHA-256 entry found for {target_asset} in SHA256SUMS.txt")
     })
 }
 
@@ -391,7 +391,7 @@ pub fn verify_part_against_checksums(
         let actual = sha256_file(part_path)?;
         if !constant_time_eq_ascii(&expected, &actual) {
             return Err(format!(
-                "SHA-256 チェックサムが一致しません（期待値: {}… / 実測値: {}…）",
+                "SHA-256 checksum mismatch (expected: {}... / actual: {}...)",
                 &expected[..12],
                 &actual[..12]
             ));
@@ -421,18 +421,18 @@ where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
     if !part_path.is_file() {
-        return Err("ダウンロード済みの一時ファイルが見つかりません。".into());
+        return Err("Downloaded temporary update file is missing.".into());
     }
     if old_path.exists()
         && let Err(err) = fs::remove_file(old_path)
     {
         let _ = fs::remove_file(part_path);
-        return Err(format_fs_permission_error("旧バックアップの削除", &err));
+        return Err(format_fs_permission_error("removing old backup", &err));
     }
 
     if let Err(err) = rename_fn(exe_path, old_path) {
         let _ = fs::remove_file(part_path);
-        return Err(format_fs_permission_error("実行ファイルの退避", &err));
+        return Err(format_fs_permission_error("backing up current executable", &err));
     }
 
     if let Err(err) = rename_fn(part_path, exe_path) {
@@ -440,10 +440,10 @@ where
         let _ = fs::remove_file(part_path);
         return match rollback {
             Ok(()) => Err(format!(
-                "新しい実行ファイルの配置に失敗したため元のバージョンへ復元しました: {err}"
+                "Failed to install the new executable; restored the previous version: {err}"
             )),
             Err(rb_err) => Err(format!(
-                "新しい実行ファイルの配置に失敗しました ({err})。復元にも失敗しました ({rb_err})。"
+                "Failed to install the new executable ({err}), and rollback also failed ({rb_err})."
             )),
         };
     }
@@ -454,10 +454,10 @@ where
 fn format_fs_permission_error(action: &str, err: &io::Error) -> String {
     if err.kind() == io::ErrorKind::PermissionDenied {
         format!(
-            "インストール先フォルダへの書き込み権限がありません（{action}）。公式ページから手動でダウンロードしてください。"
+            "No write permission in the installation folder ({action}). Please download manually from the download page."
         )
     } else {
-        format!("{action}に失敗しました: {err}")
+        format!("Failed while {action}: {err}")
     }
 }
 
@@ -465,7 +465,7 @@ pub fn launch_updated_executable(exe_path: &Path) -> Result<(), String> {
     Command::new(exe_path)
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("更新後のアプリ起動に失敗しました: {e}"))
+        .map_err(|e| format!("Failed to launch the updated application: {e}"))
 }
 
 /// Checks GitHub Releases `latest` API with a strict 3-second timeout.
@@ -478,15 +478,15 @@ pub fn check_latest_release() -> Result<CheckOutcome, String> {
     match http_get_bytes(&url, &headers, CHECK_TIMEOUT_MS, MAX_API_RESPONSE_BYTES)? {
         HttpBytesResponse::Ok(bytes) => {
             let text = String::from_utf8(bytes)
-                .map_err(|e| format!("API 応答が UTF-8 ではありません: {e}"))?;
+                .map_err(|e| format!("API response is not valid UTF-8: {e}"))?;
             parse_release_response(&text, CURRENT_VERSION, ASSET_NAME, CHECKSUM_ASSET_NAME)
         }
         HttpBytesResponse::Status(404) => Ok(CheckOutcome::UpToDate),
         HttpBytesResponse::Status(403) => Err(
-            "GitHub API のレート制限に達しました。しばらく待ってから再試行するか公式ページをご確認ください。"
+            "GitHub API rate limit exceeded. Please try again later or visit the download page."
                 .into(),
         ),
-        HttpBytesResponse::Status(code) => Err(format!("更新情報の取得に失敗しました (HTTP {code})")),
+        HttpBytesResponse::Status(code) => Err(format!("Failed to fetch update info (HTTP {code})")),
     }
 }
 
@@ -498,14 +498,14 @@ pub fn download_and_verify_update(
     let download_url = info
         .download_url
         .as_deref()
-        .ok_or_else(|| "このリリースに更新用バイナリが含まれていません。公式ページから取得してください。".to_string())?;
+        .ok_or_else(|| "This release does not contain an update binary. Please download it from the download page.".to_string())?;
     let checksum_url = info
         .checksum_url
         .as_deref()
-        .ok_or_else(|| "このリリースに SHA256SUMS.txt が含まれていません。公式ページから取得してください。".to_string())?;
+        .ok_or_else(|| "This release does not contain SHA256SUMS.txt. Please download it from the download page.".to_string())?;
 
     let exe_path = std::env::current_exe()
-        .map_err(|e| format!("現在の実行ファイルパスを取得できません: {e}"))?;
+        .map_err(|e| format!("Failed to determine current executable path: {e}"))?;
     let part_path = part_binary_path(&exe_path);
     let old_path = old_binary_path(&exe_path);
 
@@ -515,7 +515,7 @@ pub fn download_and_verify_update(
         .create(true)
         .truncate(true)
         .open(&part_path)
-        .map_err(|e| format_fs_permission_error("一時ファイルの作成", &e))?;
+        .map_err(|e| format_fs_permission_error("creating temporary file", &e))?;
 
     let dl_result = http_download_to_writer(
         download_url,
@@ -539,7 +539,7 @@ pub fn download_and_verify_update(
     if let Err(err) = part_file.flush().and_then(|_| part_file.sync_all()) {
         drop(part_file);
         let _ = fs::remove_file(&part_path);
-        return Err(format!("一時ファイルの書き込み完了に失敗しました: {err}"));
+        return Err(format!("Failed to flush temporary update file: {err}"));
     }
     drop(part_file);
 
@@ -550,11 +550,11 @@ pub fn download_and_verify_update(
         Ok(HttpBytesResponse::Ok(b)) => b,
         Ok(HttpBytesResponse::Status(code)) => {
             let _ = fs::remove_file(&part_path);
-            return Err(format!("SHA256SUMS.txt の取得に失敗しました (HTTP {code})"));
+            return Err(format!("Failed to download SHA256SUMS.txt (HTTP {code})"));
         }
         Err(err) => {
             let _ = fs::remove_file(&part_path);
-            return Err(format!("SHA256SUMS.txt の取得に失敗しました: {err}"));
+            return Err(format!("Failed to download SHA256SUMS.txt: {err}"));
         }
     };
 
@@ -562,7 +562,7 @@ pub fn download_and_verify_update(
         Ok(t) => t,
         Err(e) => {
             let _ = fs::remove_file(&part_path);
-            return Err(format!("SHA256SUMS.txt のデコードに失敗しました: {e}"));
+            return Err(format!("Failed to decode SHA256SUMS.txt: {e}"));
         }
     };
 
@@ -581,7 +581,7 @@ pub fn open_fallback_url() -> Result<(), String> {
 
 pub fn open_url_in_browser(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err("https:// または http:// の URL のみ開けます".into());
+        return Err("Only https:// and http:// URLs can be opened.".into());
     }
     #[cfg(target_os = "windows")]
     {
@@ -610,7 +610,7 @@ pub fn open_url_in_browser(url: &str) -> Result<(), String> {
             )
         };
         if res <= 32 {
-            return Err(format!("ブラウザの起動に失敗しました (code {res})"));
+            return Err(format!("Failed to open browser (code {res})"));
         }
         Ok(())
     }
@@ -620,7 +620,7 @@ pub fn open_url_in_browser(url: &str) -> Result<(), String> {
             .arg(url)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("ブラウザの起動に失敗しました: {e}"))
+            .map_err(|e| format!("Failed to open browser: {e}"))
     }
 }
 
@@ -634,9 +634,9 @@ struct ParsedHttpsUrl {
 fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
     let rest = url
         .strip_prefix("https://")
-        .ok_or_else(|| "HTTPS URL のみ許可されています".to_string())?;
+        .ok_or_else(|| "Only HTTPS URLs are allowed.".to_string())?;
     if rest.is_empty() || rest.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err("URL に不正な文字が含まれています".into());
+        return Err("URL contains invalid characters.".into());
     }
     let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
         Some(idx) => {
@@ -653,7 +653,7 @@ fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
     };
 
     if authority.is_empty() || authority.contains('@') {
-        return Err("URL のホスト部が不正です".into());
+        return Err("Invalid URL host.".into());
     }
 
     let (host, port) = if let Some(colon_idx) = authority.rfind(':') {
@@ -661,9 +661,9 @@ fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
         let port_part = &authority[colon_idx + 1..];
         let port = port_part
             .parse::<u16>()
-            .map_err(|_| "URL のポート番号が不正です".to_string())?;
+            .map_err(|_| "Invalid URL port number.".to_string())?;
         if port == 0 || host_part.is_empty() {
-            return Err("URL のホストまたはポートが不正です".into());
+            return Err("Invalid URL host or port.".into());
         }
         (host_part.to_string(), port)
     } else {
@@ -759,7 +759,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     }
 
     let mut file =
-        fs::File::open(path).map_err(|e| format!("SHA-256 検証対象の読込に失敗しました: {e}"))?;
+        fs::File::open(path).map_err(|e| format!("Failed to open file for SHA-256 verification: {e}"))?;
 
     let alg_name = to_wide_null("SHA256");
     let mut alg_handle: BcryptAlgHandle = std::ptr::null_mut();
@@ -767,7 +767,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
         BCryptOpenAlgorithmProvider(&mut alg_handle, alg_name.as_ptr(), std::ptr::null(), 0)
     };
     if status < 0 {
-        return Err(format!("BCrypt SHA256 初期化に失敗しました (0x{:08x})", status as u32));
+        return Err(format!("Failed to initialize BCrypt SHA-256 provider (0x{:08x})", status as u32));
     }
     let _alg_guard = AlgGuard(alg_handle);
 
@@ -784,7 +784,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
         )
     };
     if status < 0 {
-        return Err(format!("BCrypt ハッシュ生成に失敗しました (0x{:08x})", status as u32));
+        return Err(format!("Failed to create BCrypt hash object (0x{:08x})", status as u32));
     }
     let _hash_guard = HashGuard(hash_handle);
 
@@ -792,20 +792,20 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| format!("SHA-256 計算中のファイル読込に失敗しました: {e}"))?;
+            .map_err(|e| format!("Failed to read file during SHA-256 calculation: {e}"))?;
         if n == 0 {
             break;
         }
         let status = unsafe { BCryptHashData(hash_handle, buf.as_ptr(), n as u32, 0) };
         if status < 0 {
-            return Err(format!("BCrypt ハッシュ更新に失敗しました (0x{:08x})", status as u32));
+            return Err(format!("Failed to update BCrypt hash (0x{:08x})", status as u32));
         }
     }
 
     let mut digest = [0u8; 32];
     let status = unsafe { BCryptFinishHash(hash_handle, digest.as_mut_ptr(), 32, 0) };
     if status < 0 {
-        return Err(format!("BCrypt ハッシュ完了に失敗しました (0x{:08x})", status as u32));
+        return Err(format!("Failed to finalize BCrypt hash (0x{:08x})", status as u32));
     }
 
     let mut hex = String::with_capacity(64);
@@ -818,7 +818,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 
 #[cfg(not(target_os = "windows"))]
 pub fn sha256_file(_path: &Path) -> Result<String, String> {
-    Err("SHA-256 検証は Windows 環境でのみサポートされています".into())
+    Err("SHA-256 verification is only supported on Windows.".into())
 }
 
 // ============================================================================
@@ -964,7 +964,7 @@ mod winhttp {
         }
         if session_raw.is_null() {
             return Err(format!(
-                "WinHTTP セッションの作成に失敗しました: {}",
+                "Failed to create WinHTTP session: {}",
                 io::Error::last_os_error()
             ));
         }
@@ -979,7 +979,7 @@ mod winhttp {
         let connect_raw = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0) };
         if connect_raw.is_null() {
             return Err(format!(
-                "接続先の初期化に失敗しました: {}",
+                "Failed to initialize connection: {}",
                 io::Error::last_os_error()
             ));
         }
@@ -1000,7 +1000,7 @@ mod winhttp {
         };
         if request_raw.is_null() {
             return Err(format!(
-                "HTTP リクエストの作成に失敗しました: {}",
+                "Failed to create HTTP request: {}",
                 io::Error::last_os_error()
             ));
         }
@@ -1031,7 +1031,7 @@ mod winhttp {
             };
             if ok == 0 {
                 return Err(format!(
-                    "HTTP ヘッダ設定に失敗しました: {}",
+                    "Failed to set HTTP request header: {}",
                     io::Error::last_os_error()
                 ));
             }
@@ -1050,7 +1050,7 @@ mod winhttp {
         };
         if sent == 0 {
             return Err(format!(
-                "サーバーへ接続できませんでした: {}",
+                "Failed to connect to server: {}",
                 io::Error::last_os_error()
             ));
         }
@@ -1058,7 +1058,7 @@ mod winhttp {
         let received = unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) };
         if received == 0 {
             return Err(format!(
-                "サーバーからの応答を受信できませんでした: {}",
+                "Failed to receive response from server: {}",
                 io::Error::last_os_error()
             ));
         }
@@ -1077,7 +1077,7 @@ mod winhttp {
         };
         if ok == 0 {
             return Err(format!(
-                "HTTP ステータス取得に失敗しました: {}",
+                "Failed to query HTTP status code: {}",
                 io::Error::last_os_error()
             ));
         }
@@ -1125,14 +1125,14 @@ mod winhttp {
         if let Some(cl) = req.content_length
             && cl > max_bytes as u64
         {
-            return Err("応答サイズが上限を超えています".into());
+            return Err("Response size exceeds the allowed limit.".into());
         }
 
         let mut out = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
         loop {
             if Instant::now() > deadline {
-                return Err("応答の受信がタイムアウトしました".into());
+                return Err("Timed out while receiving response.".into());
             }
             let mut read: Dword = 0;
             let ok = unsafe {
@@ -1145,7 +1145,7 @@ mod winhttp {
             };
             if ok == 0 {
                 return Err(format!(
-                    "データ読込に失敗しました: {}",
+                    "Failed to read response data: {}",
                     io::Error::last_os_error()
                 ));
             }
@@ -1154,7 +1154,7 @@ mod winhttp {
             }
             let next_len = out.len().saturating_add(read as usize);
             if next_len > max_bytes {
-                return Err("応答サイズが上限を超えています".into());
+                return Err("Response size exceeds the allowed limit.".into());
             }
             out.extend_from_slice(&chunk[..read as usize]);
         }
@@ -1171,14 +1171,14 @@ mod winhttp {
         let req = open_get_request(url, &[], timeout_ms)?;
         if req.status_code != 200 {
             return Err(format!(
-                "バイナリのダウンロードに失敗しました (HTTP {})",
+                "Failed to download update binary (HTTP {})",
                 req.status_code
             ));
         }
         if let Some(cl) = req.content_length
             && cl > max_bytes
         {
-            return Err("ダウンロードファイルサイズが上限を超えています".into());
+            return Err("Downloaded file size exceeds the allowed limit.".into());
         }
 
         let mut total_written: u64 = 0;
@@ -1198,7 +1198,7 @@ mod winhttp {
             };
             if ok == 0 {
                 return Err(format!(
-                    "ダウンロード中に通信が中断されました: {}",
+                    "Connection interrupted during download: {}",
                     io::Error::last_os_error()
                 ));
             }
@@ -1207,11 +1207,11 @@ mod winhttp {
             }
             total_written = total_written.saturating_add(read as u64);
             if total_written > max_bytes {
-                return Err("ダウンロードファイルサイズが上限を超えています".into());
+                return Err("Downloaded file size exceeds the allowed limit.".into());
             }
             writer
                 .write_all(&chunk[..read as usize])
-                .map_err(|e| format!("一時ファイルへの書き込みに失敗しました: {e}"))?;
+                .map_err(|e| format!("Failed to write temporary update file: {e}"))?;
             if total_written.saturating_sub(last_reported) >= PROGRESS_EMIT_STEP_BYTES {
                 last_reported = total_written;
                 on_progress(total_written, req.content_length);
@@ -1219,7 +1219,7 @@ mod winhttp {
         }
 
         if total_written == 0 {
-            return Err("ダウンロードされたファイルが空でした".into());
+            return Err("Downloaded file is empty.".into());
         }
         on_progress(total_written, req.content_length);
         Ok(total_written)
@@ -1254,7 +1254,7 @@ fn http_get_bytes(
     _timeout_ms: u32,
     _max_bytes: usize,
 ) -> Result<HttpBytesResponse, String> {
-    Err("WinHTTP クライアントは Windows 環境でのみサポートされています".into())
+    Err("WinHTTP client is only supported on Windows.".into())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1265,7 +1265,7 @@ fn http_download_to_writer(
     _writer: &mut impl Write,
     _on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<u64, String> {
-    Err("WinHTTP クライアントは Windows 環境でのみサポートされています".into())
+    Err("WinHTTP client is only supported on Windows.".into())
 }
 
 #[cfg(test)]
@@ -1511,7 +1511,7 @@ mod tests {
             }
         })
         .unwrap_err();
-        assert!(err.contains("復元"));
+        assert!(err.contains("restored"));
         assert_eq!(fs::read(&exe).unwrap(), b"version-2");
         assert!(!old.exists(), ".old should be restored back to exe");
         assert!(!part.exists(), ".part should be cleaned up on rollback");

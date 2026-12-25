@@ -49,6 +49,28 @@ enum UpdateUiState {
     Error(String),
 }
 
+struct SimpleTooltip {
+    text: SharedString,
+    theme: Theme,
+}
+
+impl Render for SimpleTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(t.card_elevated)
+            .border_1()
+            .border_color(t.border_hover)
+            .shadow_md()
+            .text_size(px(11.0))
+            .text_color(t.text_primary)
+            .child(self.text.clone())
+    }
+}
+
 #[derive(Debug, Clone)]
 enum SetupState {
     Idle {
@@ -375,7 +397,7 @@ impl MainView {
             self.update_busy = false;
             if manual {
                 self.update_state =
-                    UpdateUiState::Error(format!("更新確認スレッドの起動に失敗しました: {err}"));
+                    UpdateUiState::Error(format!("Failed to start update check thread: {err}"));
                 cx.notify();
             }
             return;
@@ -385,7 +407,7 @@ impl MainView {
             let result = rx
                 .recv()
                 .await
-                .unwrap_or_else(|_| Err("更新確認が中断されました".into()));
+                .unwrap_or_else(|_| Err("Update check was interrupted.".into()));
             let _ = this.update(cx, |view, cx| {
                 view.update_busy = false;
                 match result {
@@ -425,7 +447,7 @@ impl MainView {
         }
         if self.is_busy() {
             self.update_state = UpdateUiState::Error(
-                "圧縮または FFmpeg ダウンロードの実行中は更新できません。完了またはキャンセルしてから再試行してください。"
+                "Cannot update while compression or FFmpeg download is in progress. Please wait for it to finish or cancel it first."
                     .into(),
             );
             cx.notify();
@@ -436,7 +458,7 @@ impl MainView {
         };
         if !info.can_self_update() {
             self.update_state = UpdateUiState::Error(
-                "このリリースには自動更新用アセットまたは SHA256SUMS.txt が含まれていません。公式ページから手動でダウンロードしてください。"
+                "This release does not include self-update assets or SHA256SUMS.txt. Please download it manually from the download page."
                     .into(),
             );
             cx.notify();
@@ -469,7 +491,7 @@ impl MainView {
         if let Err(err) = spawn_res {
             self.update_busy = false;
             self.update_state =
-                UpdateUiState::Error(format!("更新スレッドの起動に失敗しました: {err}"));
+                UpdateUiState::Error(format!("Failed to start update thread: {err}"));
             cx.notify();
             return;
         }
@@ -506,7 +528,7 @@ impl MainView {
                                 let _ = std::fs::remove_file(&verified.part_path);
                                 view.update_busy = false;
                                 view.update_state = UpdateUiState::Error(
-                                    "圧縮またはダウンロードが実行中のため、再起動を中止しました。完了後に再試行してください。"
+                                    "Restart cancelled because a compression or download is in progress. Please try again once it completes."
                                         .into(),
                                 );
                                 cx.notify();
@@ -541,7 +563,7 @@ impl MainView {
                 let _ = this.update(cx, |view, cx| {
                     view.update_busy = false;
                     view.update_state = UpdateUiState::Error(
-                        "更新処理が予期せず中断されました。公式ページから手動でダウンロードしてください。"
+                        "Update process was unexpectedly interrupted. Please download manually from the download page."
                             .into(),
                     );
                     cx.notify();
@@ -1271,7 +1293,16 @@ impl MainView {
         };
         let update_checking =
             self.update_busy && matches!(self.update_state, UpdateUiState::Checking);
-        let has_update = self.update_available.is_some();
+        let available_version = self
+            .update_available
+            .as_ref()
+            .map(|info| info.version.clone());
+        let has_update = available_version.is_some();
+        let update_tooltip: SharedString = match &available_version {
+            Some(ver) => format!("Update available: v{ver}").into(),
+            None if update_checking => "Checking for updates...".into(),
+            None => "Check for updates".into(),
+        };
 
         div()
             .h(px(46.0))
@@ -1302,29 +1333,7 @@ impl MainView {
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(t.text_primary)
                             .child("SlimVid"),
-                    )
-                    .when_some(self.update_available.clone(), |el, info| {
-                        el.child(
-                            div()
-                                .id("btn-update-badge")
-                                .flex_shrink_0()
-                                .px(px(7.0))
-                                .py(px(1.5))
-                                .rounded(px(999.0))
-                                .bg(t.accent_soft)
-                                .border_1()
-                                .border_color(t.accent)
-                                .text_size(px(11.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(t.accent)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(t.accent).text_color(t.accent_text))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_update_modal(false, window, cx);
-                                }))
-                                .child(format!("v{} あり", info.version)),
-                        )
-                    }),
+                    ),
             )
             .child(
                 div()
@@ -1336,29 +1345,66 @@ impl MainView {
                     .child(
                         div()
                             .id("btn-check-updates")
+                            .flex()
                             .flex_shrink_0()
-                            .px_2p5()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .px(if has_update { px(8.0) } else { px(7.0) })
                             .py_1()
                             .rounded(px(6.0))
-                            .bg(t.card_bg)
+                            .bg(if has_update { t.accent_soft } else { t.card_bg })
                             .border_1()
                             .border_color(if has_update { t.accent } else { t.border })
                             .text_xs()
-                            .text_color(if has_update {
+                            .text_color(if has_update || update_checking {
                                 t.accent
                             } else {
                                 t.text_secondary
                             })
                             .cursor_pointer()
-                            .hover(|s| s.bg(t.card_hover).border_color(t.border_hover))
+                            .hover(move |s| {
+                                s.bg(if has_update {
+                                    t.accent_soft
+                                } else {
+                                    t.card_hover
+                                })
+                                .border_color(if has_update {
+                                    t.accent_hover
+                                } else {
+                                    t.border_hover
+                                })
+                            })
+                            .tooltip(move |_window, cx| {
+                                let text = update_tooltip.clone();
+                                cx.new(move |_| SimpleTooltip { text, theme: t }).into()
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let should_check = this.update_available.is_none();
                                 this.open_update_modal(should_check, window, cx);
                             }))
-                            .child(if update_checking {
-                                "確認中…"
-                            } else {
-                                "更新確認"
+                            .when(has_update, |el| {
+                                el.child(
+                                    div()
+                                        .size(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(999.0))
+                                        .bg(t.accent),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .line_height(px(14.0))
+                                    .child("↻"),
+                            )
+                            .when_some(available_version, |el, ver| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(format!("v{ver}")),
+                                )
                             }),
                     )
                     .child(
@@ -1397,7 +1443,7 @@ impl MainView {
                 let notes_preview = summarize_release_notes(&info.release_notes);
                 let size_text = info
                     .asset_size
-                    .map(|s| format!("（{}）", format_bytes(s)))
+                    .map(|s| format!(" ({})", format_bytes(s)))
                     .unwrap_or_default();
 
                 div()
@@ -1419,14 +1465,14 @@ impl MainView {
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_primary)
-                                    .child(format!("新しいバージョン v{} が利用可能です", info.version)),
+                                    .child(format!("Update Available: v{}", info.version)),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(t.text_secondary)
                                     .child(format!(
-                                        "現在: v{CURRENT_VERSION}  →  最新: v{}{size_text}",
+                                        "Current: v{CURRENT_VERSION}  →  Latest: v{}{size_text}",
                                         info.version
                                     )),
                             ),
@@ -1454,7 +1500,7 @@ impl MainView {
                                 .bg(t.warning_bg)
                                 .text_size(px(11.0))
                                 .text_color(t.warning)
-                                .child("圧縮または FFmpeg ダウンロードの実行中は更新できません。完了またはキャンセルしてから再試行してください。"),
+                                .child("Cannot update while compression or FFmpeg download is in progress. Wait for it to finish or cancel it first."),
                         )
                     })
                     .when(!app_busy && !can_self_update, |el| {
@@ -1466,7 +1512,7 @@ impl MainView {
                                 .bg(t.warning_bg)
                                 .text_size(px(11.0))
                                 .text_color(t.warning)
-                                .child("このリリースには自動更新用ファイルまたは SHA256SUMS.txt が不足しています。公式ページから取得してください。"),
+                                .child("This release is missing the auto-update binary or SHA256SUMS.txt. Please use the Download Page instead."),
                         )
                     })
                     .child(
@@ -1493,7 +1539,7 @@ impl MainView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_update_modal(window, cx);
                                     }))
-                                    .child("後で"),
+                                    .child("Later"),
                             )
                             .child(
                                 div()
@@ -1512,7 +1558,7 @@ impl MainView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_update_fallback_page(cx);
                                     }))
-                                    .child("公式ページを開く"),
+                                    .child("Download Page"),
                             )
                             .child(
                                 div()
@@ -1542,7 +1588,7 @@ impl MainView {
                                             this.start_self_update(window, cx);
                                         }
                                     }))
-                                    .child("今すぐ更新して再起動"),
+                                    .child("Update & Restart"),
                             ),
                     )
                     .into_any_element()
@@ -1560,7 +1606,7 @@ impl MainView {
                         .border_color(t.border)
                         .text_size(px(12.0))
                         .text_color(t.text_secondary)
-                        .child("GitHub Releases の最新バージョンを確認しています…"),
+                        .child("Checking GitHub Releases for the latest version..."),
                 )
                 .child(
                     div()
@@ -1585,7 +1631,7 @@ impl MainView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_update_fallback_page(cx);
                                 }))
-                                .child("公式ページを開く"),
+                                .child("Download Page"),
                         )
                         .child(
                             div()
@@ -1604,7 +1650,7 @@ impl MainView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_update_modal(window, cx);
                                 }))
-                                .child("閉じる"),
+                                .child("Close"),
                         ),
                 )
                 .into_any_element(),
@@ -1614,12 +1660,12 @@ impl MainView {
                     .map(|tot| (downloaded as f32 / tot as f32).clamp(0.0, 1.0));
                 let status_line = match total {
                     Some(tot) if tot > 0 => format!(
-                        "ダウンロード中… {} / {} ({:.0}%)",
+                        "Downloading... {} / {} ({:.0}%)",
                         format_bytes(downloaded),
                         format_bytes(tot),
                         ratio.unwrap_or(0.0) * 100.0
                     ),
-                    _ => format!("ダウンロード中… {}", format_bytes(downloaded)),
+                    _ => format!("Downloading... {}", format_bytes(downloaded)),
                 };
 
                 div()
@@ -1661,7 +1707,7 @@ impl MainView {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(t.text_muted)
-                                    .child("完了後に SHA-256 検証を行ってから自動で再起動します。"),
+                                    .child("The download will be verified with SHA-256 before restarting automatically."),
                             ),
                     )
                     .into_any_element()
@@ -1674,7 +1720,7 @@ impl MainView {
                 .border_color(t.accent)
                 .text_size(px(12.0))
                 .text_color(t.text_primary)
-                .child("SHA-256 チェックサムを検証しています…")
+                .child("Verifying SHA-256 checksum...")
                 .into_any_element(),
             UpdateUiState::Installing => div()
                 .p(px(10.0))
@@ -1684,7 +1730,7 @@ impl MainView {
                 .border_color(t.accent)
                 .text_size(px(12.0))
                 .text_color(t.text_primary)
-                .child("実行ファイルを更新して再起動しています…")
+                .child("Installing update and restarting...")
                 .into_any_element(),
             UpdateUiState::Error(msg) => div()
                 .flex()
@@ -1705,7 +1751,7 @@ impl MainView {
                                 .text_size(px(12.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(t.danger)
-                                .child("更新を完了できませんでした"),
+                                .child("Update Failed"),
                         )
                         .child(
                             div()
@@ -1739,7 +1785,7 @@ impl MainView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_update_modal(window, cx);
                                 }))
-                                .child("後で"),
+                                .child("Later"),
                         )
                         .child(
                             div()
@@ -1758,7 +1804,7 @@ impl MainView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.start_update_check(true, cx);
                                 }))
-                                .child("再確認"),
+                                .child("Retry"),
                         )
                         .child(
                             div()
@@ -1776,7 +1822,7 @@ impl MainView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_update_fallback_page(cx);
                                 }))
-                                .child("公式ページを開く"),
+                                .child("Download Page"),
                         ),
                 )
                 .into_any_element(),
@@ -1800,9 +1846,9 @@ impl MainView {
                                 t.text_secondary
                             })
                             .child(if is_up_to_date {
-                                format!("最新バージョン (v{CURRENT_VERSION}) を使用しています。")
+                                format!("You are up to date (v{CURRENT_VERSION}).")
                             } else {
-                                "最新バージョンの有無を確認できます。".to_string()
+                                "Check if a newer version of SlimVid is available.".to_string()
                             }),
                     )
                     .child(
@@ -1829,7 +1875,7 @@ impl MainView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_update_fallback_page(cx);
                                     }))
-                                    .child("公式ページを開く"),
+                                    .child("Download Page"),
                             )
                             .child(
                                 div()
@@ -1848,7 +1894,7 @@ impl MainView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_update_check(true, cx);
                                     }))
-                                    .child("更新を確認"),
+                                    .child("Check for Updates"),
                             )
                             .child(
                                 div()
@@ -1866,7 +1912,7 @@ impl MainView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_update_modal(window, cx);
                                     }))
-                                    .child("閉じる"),
+                                    .child("Close"),
                             ),
                     )
                     .into_any_element()
@@ -1921,7 +1967,7 @@ impl MainView {
                                                 .text_size(px(14.0))
                                                 .font_weight(gpui::FontWeight::BOLD)
                                                 .text_color(t.text_primary)
-                                                .child("ソフトウェア更新"),
+                                                .child("Check for Updates"),
                                         )
                                         .child(
                                             div()
@@ -1972,7 +2018,7 @@ impl MainView {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(t.text_secondary)
-                                        .child("起動時の自動チェック（24時間ごと）"),
+                                        .child("Check automatically on startup (daily)"),
                                 )
                                 .child(
                                     div()
