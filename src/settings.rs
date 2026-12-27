@@ -3,20 +3,28 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::compress::Preset;
+use crate::core::compress::{DEFAULT_CUSTOM_TARGET_MB, Preset, sanitize_custom_target_mb};
 use crate::core::gpu::VideoEncoder;
+use crate::i18n::AppLanguage;
 use crate::ui::theme::ThemeMode;
 
-pub const DEFAULT_WINDOW_WIDTH: f32 = 560.0;
-pub const DEFAULT_WINDOW_HEIGHT: f32 = 420.0;
-pub const MIN_WINDOW_WIDTH: f32 = 480.0;
-pub const MIN_WINDOW_HEIGHT: f32 = 380.0;
+pub const DEFAULT_WINDOW_WIDTH: f32 = 760.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 650.0;
+pub const MIN_WINDOW_WIDTH: f32 = 620.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 560.0;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn default_custom_target_mb() -> f64 {
+    DEFAULT_CUSTOM_TARGET_MB
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    pub language: AppLanguage,
     pub preset: Preset,
+    #[serde(default = "default_custom_target_mb")]
+    pub custom_target_mb: f64,
     pub cached_encoder: Option<VideoEncoder>,
     pub cached_ffmpeg_path: Option<String>,
     pub custom_ffmpeg_dir: Option<String>,
@@ -28,7 +36,9 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            language: AppLanguage::Auto,
             preset: Preset::Balanced,
+            custom_target_mb: DEFAULT_CUSTOM_TARGET_MB,
             cached_encoder: None,
             cached_ffmpeg_path: None,
             custom_ffmpeg_dir: None,
@@ -49,7 +59,10 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
     let Ok(raw) = fs::read_to_string(path) else {
         return AppSettings::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let cleaned = raw.trim_start_matches('\u{feff}');
+    let mut settings: AppSettings = serde_json::from_str(cleaned).unwrap_or_default();
+    settings.custom_target_mb = sanitize_custom_target_mb(settings.custom_target_mb);
+    settings
 }
 
 pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
@@ -82,13 +95,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_roundtrip_and_invalid_fallback() {
-        let dir = std::env::temp_dir().join(format!("slimvid_settings_test_{}", std::process::id()));
+    fn settings_roundtrip_bom_and_legacy_fallback() {
+        let dir =
+            std::env::temp_dir().join(format!("slimvid_settings_test_{}", std::process::id()));
         let path = dir.join("settings.json");
 
         let s = AppSettings {
             theme: ThemeMode::Light,
-            preset: Preset::Under10MB,
+            language: AppLanguage::Japanese,
+            preset: Preset::Discord10MB,
+            custom_target_mb: 12.5,
             cached_encoder: Some(VideoEncoder::Nvenc),
             cached_ffmpeg_path: Some(r"C:\ffmpeg\bin\ffmpeg.exe".into()),
             custom_ffmpeg_dir: Some(r"C:\ffmpeg\bin".into()),
@@ -98,14 +114,15 @@ mod tests {
         save_settings_to(&path, &s).unwrap();
         assert_eq!(load_settings_from(&path), s);
 
-        // Backward compatibility: legacy settings without updater fields load defaults.
-        let legacy_json = r#"{"theme":"light","preset":"under_10mb"}"#;
+        // Backward compatibility + UTF-8 BOM tolerance for v0.2.1 settings.json
+        let legacy_json = "\u{feff}{\"theme\":\"light\",\"preset\":\"under_25mb\"}";
         fs::write(&path, legacy_json).unwrap();
         let legacy = load_settings_from(&path);
         assert_eq!(legacy.theme, ThemeMode::Light);
-        assert_eq!(legacy.preset, Preset::Under10MB);
+        assert_eq!(legacy.preset, Preset::XSns15MB);
+        assert_eq!(legacy.language, AppLanguage::Auto);
+        assert!((legacy.custom_target_mb - DEFAULT_CUSTOM_TARGET_MB).abs() < 1e-6);
         assert!(legacy.auto_check_updates);
-        assert_eq!(legacy.last_update_check_epoch, 0);
 
         fs::write(&path, "{broken json").unwrap();
         assert_eq!(load_settings_from(&path), AppSettings::default());

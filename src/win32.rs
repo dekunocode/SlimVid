@@ -445,6 +445,29 @@ pub fn flash_window_if_background(hwnd: HwndHandle) {
 #[cfg(not(target_os = "windows"))]
 pub fn flash_window_if_background(_hwnd: HwndHandle) {}
 
+/// Query the Windows user locale name (e.g. `"ja-JP"`, `"en-US"`, `"zh-CN"`).
+#[cfg(target_os = "windows")]
+pub fn system_locale_name() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 1 {
+        let used = ((len as usize) - 1).min(buf.len());
+        String::from_utf16_lossy(&buf[..used])
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn system_locale_name() -> String {
+    std::env::var("LANG").unwrap_or_default()
+}
+
 /// Reveal a file in Windows Explorer.
 #[cfg(target_os = "windows")]
 pub fn reveal_in_explorer(path: &Path) {

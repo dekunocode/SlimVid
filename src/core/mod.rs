@@ -1,7 +1,10 @@
 pub mod compress;
 pub mod ffmpeg_locator;
 pub mod gpu;
+pub mod preview;
 pub mod probe;
+pub mod sample_video;
+pub mod trim_detect;
 
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;

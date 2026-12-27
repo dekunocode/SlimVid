@@ -1,6 +1,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod core;
+mod i18n;
+mod sendto;
 mod settings;
 mod ui;
 mod updater;
@@ -15,7 +17,9 @@ use crate::settings::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
     load_settings,
 };
+use crate::ui::command_palette;
 use crate::ui::main_view::{MainView, register_key_bindings};
+use crate::ui::text_input;
 
 fn main() {
     updater::cleanup_old_binary();
@@ -23,6 +27,8 @@ fn main() {
     let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
     application().run(move |cx: &mut App| {
+        text_input::register_key_bindings(cx);
+        command_palette::register_key_bindings(cx);
         register_key_bindings(cx);
 
         let window_bounds = WindowBounds::Windowed(Bounds::centered(
