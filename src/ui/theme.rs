@@ -55,6 +55,7 @@ pub struct Theme {
     pub danger: Hsla,
     pub danger_bg: Hsla,
     pub track_bg: Hsla,
+    #[cfg_attr(feature = "offline", allow(dead_code))]
     pub overlay_bg: Hsla,
 }
 

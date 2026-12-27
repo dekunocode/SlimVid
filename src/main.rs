@@ -5,6 +5,7 @@ mod i18n;
 mod sendto;
 mod settings;
 mod ui;
+#[cfg(not(feature = "offline"))]
 mod updater;
 mod win32;
 
@@ -22,6 +23,7 @@ use crate::ui::main_view::{MainView, register_key_bindings};
 use crate::ui::text_input;
 
 fn main() {
+    #[cfg(not(feature = "offline"))]
     updater::cleanup_old_binary();
     let initial_settings = load_settings();
     let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();

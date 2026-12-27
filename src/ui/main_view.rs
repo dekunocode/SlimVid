@@ -39,7 +39,10 @@ use crate::ui::command_palette::{
 use crate::ui::split_preview::{SplitPreviewState, render_split_preview};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::{Theme, ThemeMode};
+#[cfg(not(feature = "offline"))]
 use crate::updater::{self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress};
+#[cfg(feature = "offline")]
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 use crate::win32::{
     HwndHandle, TaskbarProgress, TaskbarState, extract_hwnd, flash_window_if_background,
     read_clipboard_files, reveal_in_explorer, set_window_title, write_clipboard_files,
@@ -95,10 +98,12 @@ enum PaletteAction {
     ToggleTheme,
     CycleLanguage,
     ToggleSendTo,
+    #[cfg(not(feature = "offline"))]
     CheckUpdates,
     ResetToReady,
 }
 
+#[cfg(not(feature = "offline"))]
 #[derive(Debug, Clone)]
 enum UpdateUiState {
     Idle,
@@ -355,9 +360,13 @@ pub struct MainView {
     toast_seq: u64,
     _subscriptions: Vec<Subscription>,
     // Self-updater
+    #[cfg(not(feature = "offline"))]
     update_available: Option<UpdateInfo>,
+    #[cfg(not(feature = "offline"))]
     update_modal_open: bool,
+    #[cfg(not(feature = "offline"))]
     update_busy: bool,
+    #[cfg(not(feature = "offline"))]
     update_state: UpdateUiState,
 }
 
@@ -463,9 +472,13 @@ impl MainView {
             toast: None,
             toast_seq: 0,
             _subscriptions: vec![pal_sub, mb_sub],
+            #[cfg(not(feature = "offline"))]
             update_available: None,
+            #[cfg(not(feature = "offline"))]
             update_modal_open: false,
+            #[cfg(not(feature = "offline"))]
             update_busy: false,
+            #[cfg(not(feature = "offline"))]
             update_state: UpdateUiState::Idle,
         };
 
@@ -478,6 +491,7 @@ impl MainView {
             view.accept_input_paths(&initial_paths, cx);
         }
 
+        #[cfg(not(feature = "offline"))]
         if updater::should_auto_check(
             view.settings.auto_check_updates,
             view.settings.last_update_check_epoch,
@@ -535,16 +549,30 @@ impl MainView {
     }
 
     fn is_update_in_progress(&self) -> bool {
-        matches!(
-            self.update_state,
-            UpdateUiState::Downloading { .. }
-                | UpdateUiState::Verifying
-                | UpdateUiState::Installing
-        )
+        #[cfg(not(feature = "offline"))]
+        {
+            matches!(
+                self.update_state,
+                UpdateUiState::Downloading { .. }
+                    | UpdateUiState::Verifying
+                    | UpdateUiState::Installing
+            )
+        }
+        #[cfg(feature = "offline")]
+        {
+            false
+        }
     }
 
     fn is_modal_blocking(&self) -> bool {
-        self.is_dialog_open || self.update_modal_open || self.palette.open
+        #[cfg(not(feature = "offline"))]
+        {
+            self.is_dialog_open || self.update_modal_open || self.palette.open
+        }
+        #[cfg(feature = "offline")]
+        {
+            self.is_dialog_open || self.palette.open
+        }
     }
 
     fn show_toast(&mut self, text: impl Into<String>, kind: ToastKind, cx: &mut Context<Self>) {
@@ -670,7 +698,12 @@ impl MainView {
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(feature = "offline"))]
         if self.is_dialog_open || self.update_modal_open {
+            return;
+        }
+        #[cfg(feature = "offline")]
+        if self.is_dialog_open {
             return;
         }
         self.palette.open(window, cx);
@@ -726,8 +759,11 @@ impl MainView {
     ) {
         if self.palette.open {
             self.close_command_palette(window, cx);
-        } else if self.update_modal_open {
-            self.close_update_modal(window, cx);
+        } else {
+            #[cfg(not(feature = "offline"))]
+            if self.update_modal_open {
+                self.close_update_modal(window, cx);
+            }
         }
     }
 
@@ -861,6 +897,7 @@ impl MainView {
                 keywords: "sendto explorer shell right click shortcut 送る 登録 解除 发送到".into(),
                 enabled: true,
             },
+            #[cfg(not(feature = "offline"))]
             PaletteItem {
                 action: PaletteAction::CheckUpdates,
                 title: loc.get("palette.cmd.update").into(),
@@ -913,6 +950,7 @@ impl MainView {
             PaletteAction::ToggleTheme => self.toggle_theme(cx),
             PaletteAction::CycleLanguage => self.cycle_language(cx),
             PaletteAction::ToggleSendTo => self.toggle_sendto(cx),
+            #[cfg(not(feature = "offline"))]
             PaletteAction::CheckUpdates => {
                 let should_check = self.update_available.is_none();
                 self.open_update_modal(should_check, window, cx);
@@ -1353,6 +1391,7 @@ impl MainView {
 
     // ---- Self-updater ----
 
+    #[cfg(not(feature = "offline"))]
     fn open_update_modal(
         &mut self,
         trigger_check: bool,
@@ -1377,6 +1416,7 @@ impl MainView {
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn close_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_update_in_progress() {
             return;
@@ -1386,12 +1426,14 @@ impl MainView {
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
         self.settings.auto_check_updates = !self.settings.auto_check_updates;
         save_settings(&self.settings);
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn open_update_fallback_page(&mut self, cx: &mut Context<Self>) {
         if let Err(err) = updater::open_fallback_url() {
             self.update_state = UpdateUiState::Error(err);
@@ -1399,6 +1441,7 @@ impl MainView {
         }
     }
 
+    #[cfg(not(feature = "offline"))]
     fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.update_busy {
             return;
@@ -1464,6 +1507,7 @@ impl MainView {
         .detach();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn start_self_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.update_busy {
             return;
@@ -2368,13 +2412,17 @@ impl MainView {
             loc.get("sendto.tooltip_not_registered").into()
         };
 
+        #[cfg(not(feature = "offline"))]
         let update_checking =
             self.update_busy && matches!(self.update_state, UpdateUiState::Checking);
+        #[cfg(not(feature = "offline"))]
         let available_version = self
             .update_available
             .as_ref()
             .map(|info| info.version.clone());
+        #[cfg(not(feature = "offline"))]
         let has_update = available_version.is_some();
+        #[cfg(not(feature = "offline"))]
         let update_tooltip: SharedString = match &available_version {
             Some(ver) => loc.format1("toolbar.update_available", ver).into(),
             None if update_checking => loc.get("toolbar.update_checking").into(),
@@ -2511,66 +2559,75 @@ impl MainView {
                             }))
                             .child(">_"),
                     )
-                    .child(
-                        div()
-                            .id("btn-check-updates")
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(4.0))
-                            .px(if has_update { px(7.0) } else { px(6.0) })
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(if has_update { t.accent_soft } else { t.card_bg })
-                            .border_1()
-                            .border_color(if has_update { t.accent } else { t.border })
-                            .text_size(px(11.0))
-                            .text_color(if has_update || update_checking {
-                                t.accent
-                            } else {
-                                t.text_secondary
-                            })
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                s.bg(if has_update {
-                                    t.accent_soft
-                                } else {
-                                    t.card_hover
-                                })
-                                .border_color(if has_update {
-                                    t.accent_hover
-                                } else {
-                                    t.border_hover
-                                })
-                            })
-                            .tooltip(move |_window, cx| {
-                                let text = update_tooltip.clone();
-                                cx.new(move |_| SimpleTooltip { text, theme: t }).into()
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let should_check = this.update_available.is_none();
-                                this.open_update_modal(should_check, window, cx);
-                            }))
-                            .when(has_update, |el| {
-                                el.child(
-                                    div()
-                                        .size(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(999.0))
-                                        .bg(t.accent),
-                                )
-                            })
-                            .child(div().text_size(px(12.0)).line_height(px(14.0)).child("↻"))
-                            .when_some(available_version, |el, ver| {
-                                el.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .child(format!("v{ver}")),
-                                )
-                            }),
-                    )
+                    .when(cfg!(not(feature = "offline")), |el| {
+                        #[cfg(not(feature = "offline"))]
+                        {
+                            el.child(
+                                div()
+                                    .id("btn-check-updates")
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(4.0))
+                                    .px(if has_update { px(7.0) } else { px(6.0) })
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(if has_update { t.accent_soft } else { t.card_bg })
+                                    .border_1()
+                                    .border_color(if has_update { t.accent } else { t.border })
+                                    .text_size(px(11.0))
+                                    .text_color(if has_update || update_checking {
+                                        t.accent
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(if has_update {
+                                            t.accent_soft
+                                        } else {
+                                            t.card_hover
+                                        })
+                                        .border_color(if has_update {
+                                            t.accent_hover
+                                        } else {
+                                            t.border_hover
+                                        })
+                                    })
+                                    .tooltip(move |_window, cx| {
+                                        let text = update_tooltip.clone();
+                                        cx.new(move |_| SimpleTooltip { text, theme: t }).into()
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let should_check = this.update_available.is_none();
+                                        this.open_update_modal(should_check, window, cx);
+                                    }))
+                                    .when(has_update, |el| {
+                                        el.child(
+                                            div()
+                                                .size(px(6.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(999.0))
+                                                .bg(t.accent),
+                                        )
+                                    })
+                                    .child(div().text_size(px(12.0)).line_height(px(14.0)).child("↻"))
+                                    .when_some(available_version, |el, ver| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .child(format!("v{ver}")),
+                                        )
+                                    }),
+                            )
+                        }
+                        #[cfg(feature = "offline")]
+                        {
+                            el
+                        }
+                    })
                     .child(
                         div()
                             .id("theme-toggle")
@@ -4617,6 +4674,7 @@ impl MainView {
             )
     }
 
+    #[cfg(not(feature = "offline"))]
     fn render_update_modal(&self, t: Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.update_modal_open {
             return None;
@@ -5187,7 +5245,16 @@ impl Render for MainView {
             .child(self.render_top_bar(t, cx))
             .children(self.render_toast_bar(t, cx))
             .child(body)
-            .children(self.render_update_modal(t, cx))
+            .when(cfg!(not(feature = "offline")), |el| {
+                #[cfg(not(feature = "offline"))]
+                {
+                    el.children(self.render_update_modal(t, cx))
+                }
+                #[cfg(feature = "offline")]
+                {
+                    el
+                }
+            })
             .children(palette_overlay)
     }
 }
@@ -5200,6 +5267,7 @@ fn format_mb_input(mb: f64) -> String {
     }
 }
 
+#[cfg(not(feature = "offline"))]
 fn summarize_release_notes(notes: &str) -> Option<String> {
     let lines: Vec<&str> = notes
         .lines()

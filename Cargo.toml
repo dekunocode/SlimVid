@@ -7,6 +7,9 @@ license = "MIT"
 description = "Fast, minimal offline Windows video compressor built with Rust and GPUI"
 readme = "README.md"
 
+[features]
+offline = []
+
 [dependencies]
 async-channel = "2.5"
 gpui = "0.3.0"
