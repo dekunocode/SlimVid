@@ -4,55 +4,63 @@
 
 A fast, minimal local video compression app for Windows, built with **Rust + GPUI**.
 
-Focused on "launch fast, drop a video, shrink it instantly on the GPU," SlimVid avoids complex settings screens and completes safe MP4 compression for chat, email, and web sharing inside a single lightweight window—from single clips to multi-file batches.
+Focused on "launch fast, drop a video, shrink it instantly on the GPU," SlimVid packs safe MP4 compression for chat, blogs, and social sharing—plus 3-second live trial previews and auto-trim suggestions—into a single lightweight window.
 
-![SlimVid Dark Theme](docs/images/slimvid-dark.png)
+![SlimVid Dark Theme — 3s Live Preview & Auto-Trim](docs/images/slimvid-dark.png)
 
 <details>
-<summary>Screenshot of the compression complete screen (Done)</summary>
+<summary>More screenshots (Compression Done / <code>Ctrl+K</code> Command Palette)</summary>
 
 ![SlimVid Compression Done](docs/images/slimvid-done.png)
+
+![SlimVid Command Palette](docs/images/slimvid-palette.png)
 
 </details>
 
 ---
 
-## Key Features
+## Key Features (v0.3.0)
 
-### 1. Fast Startup, Minimal Single Window & Taskbar Integration
-- Built natively with Rust + GPUI for instant startup and a compact single window (initial size `560×420`) that stays out of your way.
-- Toggle between **Dark / Light themes** with one click from the header. Your chosen theme, preset, and encoder detection results are automatically saved to `%APPDATA%\SlimVid\settings.json`.
-- **Taskbar & Title Progress**: Displays live compression progress directly in the Windows taskbar (`ITaskbarList3`) and synchronizes it with the window title, then gently flashes the taskbar icon when a background job completes.
+### 1. Fast Startup, Minimal Single Window, Multilingual UI & Taskbar Integration
+- Built natively with Rust + GPUI for instant startup in a compact single window (initial size `760×650`, minimum `620×560`).
+- **Multilingual UI (Japanese / English / Simplified Chinese)** and one-click **Dark / Light theme** toggle in the header. Theme, language, preset, and encoder cache are automatically saved to `%APPDATA%\SlimVid\settings.json`.
+- **Taskbar & Title Progress**: Shows live progress on the Windows taskbar (`ITaskbarList3`), syncs progress to the window title, and gently flashes the taskbar icon when a background job completes.
 
-### 2. One-Action Compression & Multi-File Batch Queue
-Queue a single video or multiple files at once and process them sequentially using any of the following workflows:
-- **Drag & Drop**: Drop one or multiple video files onto the window to start compressing immediately (you can also drop the next video or batch directly onto the Done or Error screen).
-- **Clipboard Paste (`Ctrl+V`)**: Copy one or more video files in Windows Explorer (`Ctrl+C`) and press `Ctrl+V` (`CF_HDROP`) in SlimVid to queue and start compressing right away.
-- **Multi-Select File Picker**: Choose one or multiple videos via the standard file dialog using **Browse Video...** (supported extensions: `MP4` / `MOV` / `MKV` / `WebM` / `AVI` / `M4V` / `WMV` / `FLV` / `TS` / `MTS` / `M2TS` / `MPG` / `MPEG` / `3GP` / `OGV`).
-- **CLI Launch & Windows Integration**: Launch directly with file arguments (`slimvid.exe <video...>`)—ideal for dropping video files onto `slimvid.exe` or adding SlimVid to the Windows **Send To** menu.
+### 2. Target-Size MB Auto Bitrate & Discord / Blog / X Presets
+- Choose from **5 built-in presets**:
+  - **`Balanced`**: Standard preset balancing visual quality and file size.
+  - **`Discord 10MB`**: Targets a 9.5 MB safe cap for chat uploads.
+  - **`Blog 2MB`**: Targets 720p and 1.9 MB for lightweight blog embeds.
+  - **`X / SNS`**: Targets under 15 MB for social media uploads.
+  - **`Custom MB`**: Enter any target file size in MB for automatic bitrate calculation.
+- Reads duration and audio bitrate with `ffprobe`, applies a safety margin and VBV rate control, and displays the computed video bitrate and estimated output size in real time.
 
-### 3. Automatic GPU Hardware Encoder Detection & Caching
-- Runs a real background probe on available H.264 hardware encoders and automatically selects the fastest one in the order **`h264_nvenc` (NVIDIA) → `h264_qsv` (Intel) → `h264_amf` (AMD) → `libx264` (CPU fallback)**.
-- Detection results are cached against the FFmpeg path so subsequent launches are ready immediately with zero wait (click the encoder badge in the header to re-detect manually).
+### 3. 3-Second Live Trial Preview & Before/After Split Comparison
+- Click **`3s Live Preview`** to test-encode just 3 seconds starting from the current playhead before committing to a full encode.
+- Immediately inspect the estimated final size, savings percentage, and encode time, and drag the center divider to compare **Original / Compressed (3s)** side by side.
 
-### 4. Three Simple Presets & One-Click Re-Run
-- **`Balanced`**: Standard preset balancing visual quality and file size.
-- **`<= 10 MB`**: Target size preset suited for Discord and chat apps.
-- **`<= 25 MB`**: Target size preset suited for email attachments and web uploads.
-- For target-size presets, SlimVid uses `ffprobe` to read video duration and audio bitrate, then automatically computes the target video bitrate after subtracting a **9% safety margin** to account for 1-pass GPU rate control and MP4 container overhead.
-- **Fast Preset Switching & Recovery**: Re-run a finished video with a different preset in one click directly from the Done screen, click **Try <= 10 MB** directly from the Overshoot screen, or click **Retry** on an error screen without re-selecting your files.
+### 4. Auto-Trim Suggestions for Leading/Trailing Still & Silence
+- Automatically scans loaded videos (or run **`Detect Still/Silence`** manually) to detect leading and trailing frozen frames and silent segments.
+- Displays a one-click suggestion chip (e.g., `Cut intro 1.2s & outro 1.0s still`) to apply or reset the trim. Manual **`Set In` / `Set Out`** markers are also available on the seek bar.
 
-### 5. Non-Destructive Output, Clipboard File Copy & High Playback Compatibility
-- **Never modifies the original file**: Writes to a temporary file during compression and saves the result in the same folder as `<original>_compressed.mp4`. If a file with the same name already exists, it appends a sequential number such as `_compressed_2.mp4` to avoid overwriting.
-- **One-Click & `Ctrl+C` Clipboard Copy (`CF_HDROP`)**: On the Done screen, click **Copy File** (or **Copy N Files** for batches) or press `Ctrl+C` to copy the compressed output file(s) to the Windows clipboard, ready to paste directly (`Ctrl+V`) into Discord, Slack, or Windows Explorer.
-- **Automatic overshoot discard**: If the output ends up equal to or larger than the original (for example with already heavily compressed videos), the temporary file is discarded automatically, the original is kept, and you can immediately **Try <= 10 MB** if desired.
-- **Safe default encoding settings**: Applies `yuv420p`, `+faststart` (optimized for web playback), VFR-safe `-fps_mode passthrough`, automatic even-dimension resizing for odd resolutions, and automatic conversion of non-AAC/MP3 audio (Opus / PCM / FLAC, etc.) to AAC 128k.
-- **Reliable cancel & exit cleanup**: On cancel or window close, a Windows Job Object (`KILL_ON_JOB_CLOSE`) immediately terminates the entire FFmpeg process tree so no temporary files are left behind.
+### 5. `Ctrl+K` Command Palette
+- Press **`Ctrl+K`** (or click `>_` in the header) to open the command palette and quickly open videos, generate a sample clip, run the 3s live preview, detect/apply auto-trim, switch presets, register/unregister SendTo, or toggle language and theme from the keyboard.
 
-### 6. Non-Bundled FFmpeg Setup Downloader
-- SlimVid itself is **MIT licensed** and does not bundle FFmpeg binaries.
-- On startup, it quickly detects `ffmpeg.exe` and `ffprobe.exe` in order: custom folder → `%LOCALAPPDATA%\SlimVid\bin` → `PATH`.
-- When FFmpeg is not found, a setup screen appears where you can finish initial setup using **Download FFmpeg** (safely downloads and extracts `ffmpeg-release-essentials.zip` from `gyan.dev` with progress display and cancel support) or **Locate Folder...** (point to an existing FFmpeg folder).
+### 6. One-Click Sample Video Onboarding (`Try Sample Video`)
+- No test clip handy? Click **`Try Sample Video`** on the start screen or from the `Ctrl+K` palette to generate a 6-second demo video (`1280×720`, 30fps) via FFmpeg with still/silent intro and outro segments so you can test auto-trim, 3s split preview, and compression right away.
+
+### 7. Drag & Drop, `Ctrl+V`, SendTo Toggle & Multi-File Batch Queue
+- **Windows SendTo Register / Unregister**: Click **`SendTo`** in the header (or use `Ctrl+K`) to add or remove SlimVid from the Windows Explorer right-click **Send To** menu in one click.
+- **Batch Processing**: Queue single or multiple videos via drag & drop, **`Ctrl+V`** (`CF_HDROP`), the multi-select file picker, or CLI arguments (`slimvid.exe <video...>`)—supports `MP4` / `MOV` / `MKV` / `WebM` / `AVI` / `M4V` / `WMV` / `FLV` / `TS` / `MTS` / `M2TS` / `MPG` / `MPEG` / `3GP` / `OGV`.
+
+### 8. GPU Hardware Encoder Detection, Clipboard Copy & Non-Destructive Output
+- Automatically probes and caches H.264 encoders in priority order: **`h264_nvenc` (NVIDIA) → `h264_qsv` (Intel) → `h264_amf` (AMD) → `libx264` (CPU fallback)**.
+- On the Done screen, click **`Copy File`** (or **`Copy N Files`**) or press **`Ctrl+C`** to copy compressed outputs (`CF_HDROP`) straight to Discord, Slack, or Explorer.
+- Never modifies original files—saves `<original>_compressed.mp4` (numbering duplicates), discards oversized outputs automatically, enforces `yuv420p`, `+faststart`, `-fps_mode passthrough`, even dimensions, and AAC audio fallback, and cleans up FFmpeg process trees via Windows Job Objects on cancel or exit.
+
+### 9. Non-Bundled FFmpeg Setup Downloader
+- SlimVid is **MIT licensed** and does not bundle FFmpeg binaries.
+- Detects `ffmpeg.exe` and `ffprobe.exe` in order: custom folder → `%LOCALAPPDATA%\SlimVid\bin` → `PATH`. When missing, a setup screen offers **`Download FFmpeg`** (`ffmpeg-release-essentials.zip` from `gyan.dev`) or **`Locate Folder...`**.
 
 ---
 
@@ -93,14 +101,16 @@ cargo build --release
 
 ```text
 ├── .github/workflows/    # Automated Windows x64 release build workflow
-├── docs/images/          # Screenshots for README (Dark / Done)
+├── docs/images/          # Screenshots for README (Dark / Done / Palette)
 ├── resources/            # Win32 application icon & version info (.rc / .ico)
 └── src/
     ├── main.rs           # App startup, CLI args, window setup & exit cleanup
+    ├── i18n.rs           # Japanese / English / Simplified Chinese localization
+    ├── sendto.rs         # Windows "Send To" shortcut register / unregister
     ├── settings.rs       # JSON settings read/write & encoder cache persistence
-    ├── win32.rs          # Win32 HWND, Job Object, ITaskbarList3 progress/flash, CF_HDROP clipboard & Explorer reveal
-    ├── core/             # FFmpeg lookup/download, GPU detection, ffprobe parsing & compression engine
-    └── ui/               # GPUI main view, setup view & Dark/Light theme
+    ├── win32.rs          # Win32 HWND, Job Object, ITaskbarList3, CF_HDROP & Explorer reveal
+    ├── core/             # FFmpeg lookup/download, GPU detection, compression, 3s preview, auto-trim & sample generator
+    └── ui/               # GPUI main view, split preview, Ctrl+K palette, text input & theme
 ```
 
 ---

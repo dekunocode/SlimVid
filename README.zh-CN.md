@@ -4,54 +4,63 @@
 
 基于 **Rust + GPUI** 构建的 Windows 高速、极简本地视频压缩工具。
 
-专注于“启动即用、拖入视频、GPU 瞬间压小”，去掉复杂的设置界面，仅通过一个轻量单窗口即可完成适合聊天、邮件和网页分享的安全 MP4 压缩。
+专注于“启动即用、拖入视频、GPU 瞬间压小”，在单个轻量窗口内即可完成适合聊天、博客与社交分享的安全 MP4 压缩、3 秒实时试压对比以及自动裁剪建议。
 
-![SlimVid Dark Theme](docs/images/slimvid-dark.png)
+![SlimVid Dark Theme — 3s Live Preview & Auto-Trim](docs/images/slimvid-dark.png)
 
 <details>
-<summary>压缩完成界面（Done）截图</summary>
+<summary>更多截图（压缩完成界面 / <code>Ctrl+K</code> 命令面板）</summary>
 
 ![SlimVid Compression Done](docs/images/slimvid-done.png)
+
+![SlimVid Command Palette](docs/images/slimvid-palette.png)
 
 </details>
 
 ---
 
-## 主要功能
+## 主要功能（v0.3.0）
 
-### 1. 快速启动 · 极简单窗口 · Windows 任务栏联动
-- 使用原生 Rust + GPUI 构建，瞬间启动，紧凑单窗口（初始尺寸 `560×420`），不打扰日常操作。
-- 可在标题栏一键切换 **Dark / Light 主题**。所选主题、预设和编码器检测结果会自动保存至 `%APPDATA%\SlimVid\settings.json`。
-- **任务栏进度与状态同步**：压缩期间通过 Windows `ITaskbarList3` 在任务栏图标上实时显示进度，并同步更新窗口标题；若压缩完成时窗口处于后台，任务栏图标会轻柔闪烁提醒。
+### 1. 快速启动 · 极简单窗口 · 多语言界面与任务栏联动
+- 使用原生 Rust + GPUI 构建，瞬间启动，紧凑单窗口（初始尺寸 `760×650`，最小 `620×560`），不打扰日常操作。
+- **日 / 英 / 简体中文多语言 UI** 与标题栏一键 **Dark / Light 主题** 切换，设置、预设与编码器缓存会自动保存至 `%APPDATA%\SlimVid\settings.json`。
+- **任务栏联动**：通过 Windows `ITaskbarList3` 在任务栏图标显示实时进度并同步窗口标题，后台完成时轻柔闪烁提醒。
 
-### 2. 多途径导入 · 批量队列 · 剪贴板快速分享
-- **拖拽投放**：将单个或多个视频文件拖入窗口即可立即开始压缩或加入批量队列（完成或出错界面也可直接拖入下一批视频）。
-- **剪贴板粘贴（`Ctrl+V`）**：在 Windows 资源管理器中复制一个或多个视频文件（`Ctrl+C`），切回 SlimVid 按下 `Ctrl+V`（`CF_HDROP`）即可开始或排队压缩。
-- **多选文件浏览**：点击 **Browse Video...** 可在系统文件对话框中一次选择多个视频（支持扩展名：`MP4` / `MOV` / `MKV` / `WebM` / `AVI` / `M4V` / `WMV` / `FLV` / `TS` / `MTS` / `M2TS` / `MPG` / `MPEG` / `3GP` / `OGV`）。
-- **命令行启动（`slimvid.exe <video...>`）**：支持通过命令行参数传入一个或多个视频路径，也可配合 Windows 右键“发送到（Send To）”或直接将视频文件拖到 `slimvid.exe` 上启动批量压缩。
-- **剪贴板复制输出（`Copy File` / `Copy N Files` / `Ctrl+C`）**：压缩完成后，点击 **Copy File**（多文件时为 **Copy N Files**）按钮或按下 `Ctrl+C`，即可将输出 MP4 文件以 `CF_HDROP` 格式写入系统剪贴板，方便直接在 Discord、Slack 或资源管理器中按 `Ctrl+V` 粘贴发送。
+### 2. 目标容量 MB 自动码率与 Discord / 博客 / X 预设
+- 内置 **5 档实用预设**：
+  - **`Balanced`**：兼顾画质与体积的标准预设。
+  - **`Discord 10MB`**：9.5 MB 安全上限，适合聊天软件发送。
+  - **`Blog 2MB`**：720p · 1.9 MB 目标，适合博客文章嵌入。
+  - **`X / SNS`**：15 MB 以下，适合社交平台上传。
+  - **`Custom MB`**：自由输入目标容量（MB），自动计算所需码率。
+- 通过 `ffprobe` 获取时长与音频码率，结合安全余量与 VBV 码率控制，实时显示目标视频码率与预估输出大小。
 
-### 3. GPU 硬件编码器自动检测与缓存
-- 在后台对可用的 H.264 硬件编码器进行实际测试，并按 **`h264_nvenc`（NVIDIA） → `h264_qsv`（Intel） → `h264_amf`（AMD） → `libx264`（CPU 回退）** 的顺序自动选择最快的编码器。
-- 检测结果会与 FFmpeg 路径绑定缓存，下次启动零等待即可使用（也可点击标题栏的编码器徽章手动重新检测）。
+### 3. 3 秒实时试压与前后分屏对比
+- 全片编码前，可从当前播放头位置点击 **`3s Live Preview`** 仅试压 3 秒。
+- 即时查看预估最终体积、压缩率与耗时，并拖动中间分隔线在 **Original / Compressed (3s)** 之间进行前后分屏画质对比。
 
-### 4. 三档简洁预设与一键重压 / 重试
-- **`Balanced`**：兼顾观感画质与文件体积的标准预设。
-- **`<= 10 MB`**：适用于 Discord 与聊天软件发送的目标体积预设。
-- **`<= 25 MB`**：适用于邮件附件与网页上传的目标体积预设。
-- 选择目标体积预设时，会通过 `ffprobe` 读取视频时长和音频码率，并扣除 **9% 安全余量** 以容纳 1-pass GPU 码率控制与 MP4 容器开销，自动计算目标视频码率。
-- **一键重压与重试**：在压缩完成（Done）界面可切换其他预设一键 **Re-run**；若输出未小于原文件（Overshoot），可直接点击 **Try <= 10 MB** 尝试更小体积预设；压缩失败时也可点击 **Retry** 立即重试。
+### 4. 开头/结尾静止与静音自动裁剪建议
+- 加载视频后自动检测（或点击 **`Detect Still/Silence`** 手动检测）开头与结尾的静止画面及静音片段。
+- 检测到可裁剪区间时会显示提示徽章（例如 `Cut intro 1.2s & outro 1.0s still`），一键即可应用或重置，也支持在进度条上使用 `Set In` / `Set Out` 手动微调。
 
-### 5. 非破坏性输出 · 超大自动丢弃 · 高播放兼容性
-- **绝不修改原文件**：压缩过程写入临时文件，完成后保存在原目录，命名为 `<原文件名>_compressed.mp4`。若同名文件已存在，则自动追加序号（如 `_compressed_2.mp4`）防止覆盖。
-- **超出原体积自动丢弃**：对于已高度压缩的视频，若输出体积不小于原文件，会自动删除临时文件并保留原文件。
-- **安全的默认编码参数**：默认应用 `yuv420p`、`+faststart`（Web 播放优化）、VFR 安全的 `-fps_mode passthrough`、奇数分辨率自动缩放为偶数，以及将非 AAC/MP3 音频（Opus / PCM / FLAC 等）自动转换为 AAC 128k。
-- **可靠的取消与退出清理**：取消或关闭窗口时，通过 Windows Job Object（`KILL_ON_JOB_CLOSE`）立即终止整个 FFmpeg 进程树，不残留临时文件。
+### 5. `Ctrl+K` 命令面板
+- 按下 **`Ctrl+K`**（或点击标题栏的 `>_` 按钮）打开命令面板，纯键盘快速执行打开视频、生成示例视频、3 秒实时试压、自动裁剪检测/应用、切换预设、SendTo 注册/卸载以及切换语言或主题。
 
-### 6. 非内置 FFmpeg 引导下载器
+### 6. 首次启动示例视频试用（`Try Sample Video`）
+- 手头没有测试视频时，在初始界面或 `Ctrl+K` 面板点击 **`Try Sample Video`**，即可通过 FFmpeg 动态生成一段带开头/结尾静止静音段的 6 秒演示视频（`1280×720` / 30fps），直接体验自动裁剪、3 秒对比与完整压缩流程。
+
+### 7. 拖拽投放 · `Ctrl+V` · SendTo 右键菜单注册/卸载 · 批量队列
+- **SendTo 右键注册/卸载**：点击标题栏的 **`SendTo`** 按钮（或通过 `Ctrl+K`），即可一键在 Windows 资源管理器右键“发送到（Send To）”菜单中注册或卸载 SlimVid。
+- **批量压缩队列**：支持拖拽、`Ctrl+V`（`CF_HDROP`）、多选文件对话框及命令行参数（`slimvid.exe <video...>`）导入单个或多个视频（支持 `MP4` / `MOV` / `MKV` / `WebM` / `AVI` / `M4V` / `WMV` / `FLV` / `TS` / `MTS` / `M2TS` / `MPG` / `MPEG` / `3GP` / `OGV`）。
+
+### 8. GPU 编码器自动检测 · 剪贴板分享 · 非破坏性安全输出
+- 按 **`h264_nvenc`（NVIDIA） → `h264_qsv`（Intel） → `h264_amf`（AMD） → `libx264`（CPU 回退）** 顺序自动检测并缓存。
+- 压缩完成后点击 **`Copy File`**（多文件时为 **`Copy N Files`**）或按 `Ctrl+C`，可将输出 MP4 以 `CF_HDROP` 格式复制至剪贴板，直接粘贴发送到 Discord、Slack 或资源管理器。
+- 绝不修改原文件，输出为 `<原文件名>_compressed.mp4`（重名自动追加序号），输出不小于原文件时自动丢弃；默认应用 `yuv420p`、`+faststart`、`-fps_mode passthrough`、奇数分辨率偶数化及 AAC 音频回退，并通过 Job Object 确保取消或退出时无残留进程。
+
+### 9. 非内置 FFmpeg 引导下载器
 - SlimVid 本体采用 **MIT 许可证**，不内置 FFmpeg 二进制文件。
-- 启动时按 自定义目录 → `%LOCALAPPDATA%\SlimVid\bin` → `PATH` 的顺序快速检测 `ffmpeg.exe` 和 `ffprobe.exe`。
-- 未检测到 FFmpeg 时会显示设置界面，可通过 **Download FFmpeg**（从 `gyan.dev` 的 `ffmpeg-release-essentials.zip` 带进度条与取消功能安全下载并解压）或 **Locate Folder...**（指定已有 FFmpeg 目录）完成首次配置。
+- 按 自定义目录 → `%LOCALAPPDATA%\SlimVid\bin` → `PATH` 顺序检测 `ffmpeg.exe` 与 `ffprobe.exe`；缺失时可通过 **`Download FFmpeg`**（`gyan.dev` 的 `ffmpeg-release-essentials.zip`）或 **`Locate Folder...`** 完成配置。
 
 ---
 
@@ -91,14 +100,16 @@ cargo build --release
 
 ```text
 ├── .github/workflows/    # Windows x64 发布自动构建工作流
-├── docs/images/          # README 截图 (Dark / Done)
+├── docs/images/          # README 截图 (Dark / Done / Palette)
 ├── resources/            # Win32 应用图标与版本信息 (.rc / .ico)
 └── src/
     ├── main.rs           # 应用启动、命令行参数解析、窗口配置与退出清理
+    ├── i18n.rs           # 日语 / 英语 / 简体中文多语言本地化
+    ├── sendto.rs         # Windows 右键“发送到（Send To）”注册/卸载
     ├── settings.rs       # JSON 配置读写与编码器缓存持久化
-    ├── win32.rs          # Win32 HWND、Job Object、任务栏进度、CF_HDROP 剪贴板与资源管理器定位
-    ├── core/             # FFmpeg 查找/下载、GPU 自动检测、ffprobe 解析与压缩引擎
-    └── ui/               # GPUI 主界面、批量队列状态、设置界面与 Dark/Light 主题
+    ├── win32.rs          # Win32 HWND、Job Object、任务栏进度、CF_HDROP 与资源管理器定位
+    ├── core/             # FFmpeg 查找/下载、GPU 检测、压缩引擎、3秒试压、自动裁剪与示例视频生成
+    └── ui/               # GPUI 主界面、分屏对比、Ctrl+K 命令面板、输入框与主题
 ```
 
 ---
